@@ -1,0 +1,159 @@
+aha-aql 0.25.0: the recorded review statements that libaql 0.8.0 does not read
+
+This file belongs to aha-aql.review-probes.txt, which has 617 statements
+and their results from aha-aql 0.13.0. It lists the 66 of them that
+libaql does not read, each with the message that aha-aql 0.25.0 returns
+for it. The messages were produced with the Go binding of libaql and with
+the guide of aha-aql. That guide has the entities of the catalog, and the
+example statement of features with the key PROD. The message texts of
+libaql 0.7.1 and 0.8.0 are the same.
+
+What to expect for the other 551 statements when they run against 0.25.0:
+
+- 8 statements are an id or one word alone. resolve-statement answers them
+  with S05 or S06 as before, or it passes on the message of libaql that a
+  statement starts with SELECT or DESCRIBE.
+- The statements that libaql reads keep their results, with two kinds of
+  exceptions.
+- A key of ORDER BY that the server refuses gets its message through
+  libaql. The first part of the text is the same, and the form line after
+  it is the one of libaql.
+- `SELECT id FROM features WHERE product = 'DEMO' HAVING COUNT(*) > 1` was
+  refused because HAVING was not supported. It is now refused at position
+  55, because the statement has no GROUP BY and no aggregate item.
+
+Format: the line of the statement as in aha-aql.review-probes.txt, then
+`ERR` and the message.
+
+>>> SELECT id FROM releases WHERE product = 'DEMO' AND parking_lot
+ERR cannot read the statement at the end of the statement: expected a comparison after the field parking_lot (=, !=, <, >, CONTAINS, LIKE, IN, IS NULL). Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT SUM(*) FROM features WHERE product = 'DEMO'
+ERR cannot read the statement at position 12 (*) FROM features WHERE p): expected a field inside SUM( ). Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM
+ERR cannot read the statement at the end of the statement: expected an entity (products, releases, features, epics, requirements, initiatives, goals, ideas, comments, users, statuses, me). Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE
+ERR cannot read the statement at the end of the statement: expected a field name. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE status = Shipped
+ERR text goes in single quotes: write 'Shipped' instead of Shipped
+>>> SELECT id FROM features WHERE product = 'DEMO' LIMIT 1;;
+ERR cannot read the statement at position 56 (;): expected the end of the statement, or JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT in this order. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' -- comment
+ERR unexpected character - at position 48. Remove it, or put the text in single quotes: 'like this'.
+>>> SELECT id FROM features WHERE product = 'DEMO' /* c */ LIMIT 1
+ERR unexpected character / at position 48. Remove it, or put the text in single quotes: 'like this'.
+>>> SELECT id FROM features WHERE product = 'DEMO' LIMIT -1
+ERR cannot read the statement at position 54 (-1): expected a whole number after LIMIT. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' LIMIT 1.5
+ERR cannot read the statement at position 54 (1.5): expected a whole number after LIMIT. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' LIMIT '2'
+ERR cannot read the statement at position 54 ('2'): expected a whole number after LIMIT. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' ORDER BY 1
+ERR cannot read the statement at position 57 (1): expected a field name. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> X INSERT INTO features (parent, name) VALUES ('DEMO-R-3', 'a'), ('DEMO-R-3', 'b')
+ERR one INSERT creates one record. Send one statement per record.
+>>> X INSERT INTO features (parent, name) VALUES ('DEMO-R-3')
+ERR 2 fields but 1 values. Write one value for each field: INSERT INTO entity (field, ...) VALUES ('value', ...)
+>>> X INSERT INTO features VALUES ('DEMO-R-3', 'a')
+ERR expected ( and the field names after the entity. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X INSERT INTO features (parent, name) VALUES ('DEMO-R-3', NULL)
+ERR NULL cannot be written. Leave the field out.
+>>> X INSERT INTO features (parent, name) VALUES ('DEMO-R-3', name)
+ERR text goes in single quotes: write 'name' instead of name
+>>> X INSERT INTO features SET parent = 'DEMO-R-3', name = 'x'
+ERR expected ( and the field names after the entity. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X INSERT features (parent, name) VALUES ('DEMO-R-3', 'a')
+ERR expected INTO after INSERT. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X UPDATE features SET status = 'In design' WHERE id = 'DEMO-1' AND status != 'x'
+ERR after WHERE id = '...', further conditions must have the form AND field = 'value'. For a field without a value write: AND field = ''
+>>> X UPDATE features SET status = 'In design' WHERE id = 'DEMO-1' AND status IN ('Shipped')
+ERR after WHERE id = '...', further conditions must have the form AND field = 'value'. For a field without a value write: AND field = ''
+>>> X UPDATE features SET status = 'In design' WHERE id = 'DEMO-1' OR status = 'Shipped'
+ERR one statement changes one record: the WHERE must start with id = '...'. Further conditions are joined with AND and have the form field = 'value'. To change several records, find their ids with the query tool and send one statement per record.
+>>> X UPDATE features SET status = 'In design' WHERE id IN ('DEMO-1')
+ERR after WHERE id = '...', further conditions must have the form AND field = 'value'. For a field without a value write: AND field = ''
+>>> X UPDATE features SET status = 'In design'
+ERR UPDATE needs WHERE id = '...' with the id of the one record to change. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X UPDATE features SET status = 'Shipped' WHERE id = 'DEMO-2' AND description = NULL
+ERR after WHERE id = '...', further conditions must have the form AND field = 'value'. For a field without a value write: AND field = ''
+>>> X UPDATE features SET status = 'Shipped' WHERE id = 'DEMO-2' AND description IS NULL
+ERR after WHERE id = '...', further conditions must have the form AND field = 'value'. For a field without a value write: AND field = ''
+>>> X UPDATE features SET status = NULL WHERE id = 'DEMO-2'
+ERR NULL cannot be written. Leave the field out.
+>>> X UPDATE features SET score = score + 1 WHERE id = 'DEMO-2'
+ERR unexpected character + at position 35. Remove it, or put the text in single quotes: 'like this'.
+>>> X UPDATE features SET name = Shipped WHERE id = 'DEMO-2'
+ERR text goes in single quotes: write 'Shipped' instead of Shipped
+>>> X DELETE features WHERE id = 'DEMO-4'
+ERR expected FROM after DELETE. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X DELETE FROM features
+ERR DELETE needs WHERE id = '...' with the id of the one record to change. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X DELETE * FROM features WHERE id = 'DEMO-4'
+ERR expected FROM after DELETE. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X SELECT id FROM features WHERE id = 'DEMO-1'
+ERR execute only changes data. Use the query tool for SELECT and DESCRIBE.
+>>> UPDATE features SET name = 'x' WHERE id = 'DEMO-1'
+ERR query only reads. Use the execute tool for INSERT, UPDATE and DELETE.
+>>> X TRUNCATE features
+ERR a statement starts with INSERT, UPDATE or DELETE. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X DROP TABLE features
+ERR a statement starts with INSERT, UPDATE or DELETE. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X INSERT INTO features (parent, name) VALUES ('DEMO-R-3', 'x'); DELETE FROM features WHERE id = 'DEMO-1'
+ERR unexpected text at position 63 (DELETE FROM features WHE). One statement, one record. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'
+>>> X DESCRIBE features
+ERR execute only changes data. Use the query tool for SELECT and DESCRIBE.
+>>> SELECT SUM(*) FROM features WHERE product = 'DEMO'
+ERR cannot read the statement at position 12 (*) FROM features WHERE p): expected a field inside SUM( ). Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT COUNT(DISTINCT *) FROM features WHERE product = 'DEMO'
+ERR cannot read the statement at position 23 (*) FROM features WHERE p): expected a field after DISTINCT. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' AND assigned_to = me
+ERR text goes in single quotes: write 'me' instead of me
+>>> DESCRIBE features releases
+ERR DESCRIBE features lists the fields of features and takes nothing else. To read records: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SHOW TABLES
+ERR a statement starts with SELECT or DESCRIBE. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> EXPLAIN SELECT id FROM features
+ERR a statement starts with SELECT or DESCRIBE. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT 1
+ERR cannot read the statement at position 8 (1): expected a field, * or COUNT(*) after SELECT. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT now()
+ERR unknown function NOW. Functions: COUNT, SUM, AVG, MIN, MAX. Example: SELECT COUNT(*) FROM products
+>>> SELECT id FROM features, releases
+ERR cannot read the statement at position 24 (, releases): expected the end of the statement, or JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT in this order. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features UNION SELECT id FROM releases
+ERR cannot read the statement at position 31 (SELECT id FROM releases): expected the end of the statement, or JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT in this order. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM (SELECT id FROM features)
+ERR a subquery stands only after IN, in the form: field IN (SELECT field FROM entity WHERE ...). Send any other subquery as its own statement first.
+>>> SELECT id FROM features LIMIT 5 OFFSET 5
+ERR OFFSET is not supported. Use WHERE to narrow the result and LIMIT to shorten it.
+>>> SELECT id FROM features LIMIT 5, 5
+ERR OFFSET is not supported. Use WHERE to narrow the result and LIMIT to shorten it.
+>>> SELECT id FROM features WHERE id = (SELECT id FROM features)
+ERR a subquery stands only after IN, in the form: field IN (SELECT field FROM entity WHERE ...). Send any other subquery as its own statement first.
+>>> SELECT id FROM features WHERE product == 'DEMO'
+ERR cannot read the statement at position 40 (= 'DEMO'): expected a value in single quotes. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' && status = 'Shipped'
+ERR unexpected character & at position 48. Remove it, or put the text in single quotes: 'like this'.
+>>> SELECT id FROM features WHERE product IS 'DEMO'
+ERR cannot read the statement at position 42 ('DEMO'): expected NULL after IS. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE 'DEMO' = product
+ERR cannot read the statement at position 31 ('DEMO' = product): expected a field name. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' AND 1 = 1
+ERR cannot read the statement at position 52 (1 = 1): expected a field name. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' AND name = name
+ERR text goes in single quotes: write 'name' instead of name
+>>> SELECT id FROM features WHERE product = 'DEMO' ORDER BY name ASC DESC
+ERR cannot read the statement at position 66 (DESC): expected the end of the statement, or JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT in this order. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' ORDER BY
+ERR cannot read the statement at the end of the statement: expected a field name. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' LIMIT
+ERR cannot read the statement at the end of the statement: expected a whole number after LIMIT. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id FROM features WHERE product = 'DEMO' LIMIT 99999999999999999999
+ERR cannot read the statement at position 54 (99999999999999999999): expected a whole number after LIMIT. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id, FROM features
+ERR cannot read the statement at position 12 (FROM features): expected a field, * or COUNT(*). Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id name FROM features WHERE product = 'DEMO' LIMIT 1
+ERR cannot read the statement at position 11 (name FROM features WHERE): expected FROM and an entity. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>> SELECT id AS select FROM features WHERE product = 'DEMO' LIMIT 1
+ERR cannot read the statement at position 14 (select FROM features WHE): expected a name after AS. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'
+>>>   DEMO-1-1 ;
+ERR a statement starts with SELECT or DESCRIBE. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'

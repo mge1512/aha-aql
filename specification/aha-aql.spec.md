@@ -2,7 +2,7 @@
 
 ## META
 Deployment:   mcp-server
-Version:      0.24.0
+Version:      0.25.0
 Spec-Schema:  0.4.0
 Author:       Matthias G. Eckermann <mge@mailbox.org>
 License:      MIT
@@ -16,13 +16,18 @@ one query language, AQL, and two tools: `query` reads, and `execute`
 changes one record. The same two tools can be called from the command line
 (see manual-mode).
 
-AQL (Aha Query Language) comes from the open source project aha-studio.
-This server implements a dialect of AQL and shares no code with aha-studio.
-The dialect differs from the original in four points:
+The server reads a statement with libaql, the library of AQL, the API
+Query Language (see DEPENDENCIES). libaql has the tokens, the grammar and
+the messages for a statement that cannot be read. This specification has
+what is particular to Aha!: the catalog, the names, the requests, and the
+evaluation of a statement.
+
+AQL started as the Aha Query Language of the open source project
+aha-studio. This server shares no code with aha-studio. Its language
+differs from that original in three points:
 
 - `id` is the reference number of a record.
 - `=` on a name is equality.
-- A statement reads one entity.
 - A write statement changes one record, and it finds that record by its id.
 
 The server calls the Aha! REST API directly. Its settings come from
@@ -56,6 +61,10 @@ MaxInValues := 20
 MaxListed := 30
 // Most records, product keys, custom fields or options that one message
 // lists (see error-messages).
+
+MaxIdEcho := 42
+// Most characters of a text that is an id alone and that message S05
+// repeats (see resolve-statement, step 1).
 
 Subdomain := string where matches("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 // The account name in https://<subdomain>.aha.io, in lower case.
@@ -122,40 +131,69 @@ TextList := List<Text>
 // The checked value of a field that has several values: the field tags, and
 // a custom field for tags or for users (see check-write-values).
 
-SelectItem    := Star | FieldItem | AggregateItem
-Star          := all fields (see read-statement, step 1)
-FieldItem     := { field: FieldName, label: Label }
-AggregateItem := {
+Side := first | second
+// The entity of a read statement that a field belongs to. first is the
+// entity after FROM, and second is the entity after JOIN. In a statement
+// without JOIN every field has the side first.
+
+ReadField := { field: FieldName, side: Side }
+// A field of a read statement.
+
+Aggregate := {
   function: count | sum | avg | min | max,
-  field:    FieldName or none,       // none means COUNT(*)
-  distinct: Boolean,
-  label:    Label
+  field:    ReadField or none,       // none means COUNT(*)
+  distinct: Boolean
 }
 
-Condition  := Comparison | NullTest | InList | AllOf | AnyOf | Negation
+SelectItem    := Star | SideStar | FieldItem | AggregateItem
+Star          := all fields (see read-statement, step 2)
+SideStar      := { side: Side }      // t.* in a statement with JOIN
+FieldItem     := { field: ReadField, label: Label }
+AggregateItem := { aggregate: Aggregate, label: Label }
+
+Operand := ReadField | Aggregate
+// An Aggregate is an operand in a HAVING condition only.
+
+Condition  := Comparison | NullTest | InList | InQuery | AllOf | AnyOf
+            | Negation
 Comparison := {
-  field:    FieldName,
-  operator: "=" | "!=" | "<" | "<=" | ">" | ">=" | "contains" | "like",
+  operand:  Operand,
+  operator: "=" | "!=" | "<" | "<=" | ">" | ">=" | "contains" | "like"
+          | "match",
   value:    Text | Number | Boolean
 }
-NullTest   := { field: FieldName, negated: Boolean }   // IS NULL, IS NOT NULL
-InList     := { field: FieldName, values: List<Value> }
+NullTest   := { operand: Operand, negated: Boolean }   // IS NULL, IS NOT NULL
+InList     := { operand: Operand, values: List<Value> }
+InQuery    := { operand: Operand, query: ReadStatement }
+// IN with a subquery. read-statement runs the subquery and puts an InList
+// with its values in this place, before it evaluates the statement.
 AllOf      := { members: List<Condition> }   // AND
 AnyOf      := { members: List<Condition> }   // OR
 Negation   := { member: Condition }          // NOT
 // Conjunct: one member of the top-level AllOf of a WHERE condition. A WHERE
 // condition that is not an AllOf has one conjunct, itself.
 
-OrderKey := { key: FieldName | Label, descending: Boolean }
+OrderKey := { key: ReadField | Label | Aggregate, descending: Boolean }
+
+Join := {
+  entity:    EntityName,   // the entity after JOIN, the second side
+  qualifier: string,       // its alias, or without an alias its name
+  reference: ReadField,    // the field of ON that refers to the other side
+  id:        ReadField     // the field of ON that is the id field of the
+                           // other side
+}
 
 ReadStatement := {
-  entity:   EntityName,
-  items:    List<SelectItem>,
-  distinct: Boolean,
-  where:    Condition or none,
-  group_by: List<FieldName>,
-  order_by: List<OrderKey>,
-  limit:    u32 or none
+  entity:    EntityName,   // the entity after FROM, the first side
+  qualifier: string,       // its alias, or without an alias its name
+  join:      Join or none,
+  items:     List<SelectItem>,
+  distinct:  Boolean,
+  where:     Condition or none,
+  group_by:  List<ReadField>,
+  having:    Condition or none,
+  order_by:  List<OrderKey>,
+  limit:     u32 or none
 }
 DescribeStatement := { entity: EntityName or none }
 InsertStatement   := {
@@ -181,7 +219,8 @@ Row := Map<Label, Value>
 // The labels are in the order of the statement.
 
 ReadResult := {
-  entity:    EntityName,
+  entity:    string,       // the name of the entity; with JOIN the two
+                           // names, joined by a comma and a space
   scope:     string,       // what was read, for example "release DEMO-R-3"
   rows:      List<Row>,
   count:     u32,          // number of rows
@@ -368,6 +407,30 @@ AhaAPI
   ApiDelete(route) -> none | ApiFailure
       DELETE. Deletes one record.
 ```
+
+```
+Aql {
+  // The public interface of libaql (see DEPENDENCIES). The specification
+  // of libaql defines the methods, the types of their inputs and results,
+  // and every message that they return. This server uses all three.
+  required-methods:
+    ParseStatement(text, allowed_kinds, guide) -> Statement | AqlError
+    RefuseAt(text, kind, position, what, guide) -> AqlError
+    RefuseWithoutId() -> AqlError
+
+  implementations-required:
+    production:  libaql, at the Version of DEPENDENCIES
+    test-double: none. The methods read nothing but their inputs, and the
+                 tests use the library itself.
+}
+```
+
+In this specification "the Statement of libaql" is the result of
+ParseStatement, with the types of the specification of libaql. The
+Statement of the TYPES section above is the statement of this server. It
+has canonical names, and resolve-statement makes it from the Statement of
+libaql. An AqlError of libaql is an AqlError of this server with the same
+kind and the same message.
 
 The server uses no other operation of Aha!, and it sends requests for no
 other host. The only other host that it connects to is an HTTPS proxy that
@@ -600,7 +663,7 @@ PRECONDITIONS:
 STEPS:
 1. If the call has a parameter other than `query` → bad_args, message A02.
 2. If `query` is absent, is not text, or is empty after trimming → bad_args, message A01.
-3. Run parse-statement with the kinds select and describe allowed; on failure → the error of parse-statement.
+3. Run resolve-statement with the kinds select and describe allowed; on failure → the error of resolve-statement.
 4. For a describe statement: run describe-statement; on failure → the error of describe-statement. Its result is the result object. Continue with step 7.
 5. For a read statement: run read-statement; on failure → the error of read-statement.
 6. Build the result object from the ReadResult. Its members, in this order:
@@ -618,7 +681,7 @@ POSTCONDITIONS:
 
 ERRORS:
 - bad_args: unknown parameter (A02); missing or empty statement (A01)
-- every error of parse-statement, describe-statement and read-statement, passed on unchanged
+- every error of resolve-statement, describe-statement and read-statement, passed on unchanged
 
 ## BEHAVIOR: execute
 Constraint: required
@@ -649,7 +712,7 @@ PRECONDITIONS:
 STEPS:
 1. If the call has a parameter other than `statement` → bad_args, message A02.
 2. If `statement` is absent, is not text, or is empty after trimming → bad_args, message A03.
-3. Run parse-statement with the kinds insert, update and delete allowed; on failure → the error of parse-statement.
+3. Run resolve-statement with the kinds insert, update and delete allowed; on failure → the error of resolve-statement.
 4. Run insert-statement, update-statement or delete-statement, according to the kind of the statement, with dry_run; on failure → the error of that behavior.
 5. Build the result object from the WriteResult: `id`, when it has a value, then each entry of `values` in its order, then `message`.
 6. Return the result object as JSON text, as the tool `query` does.
@@ -666,8 +729,8 @@ without an error:
 |---|---|
 | `<time>` | The time when the call ended, in UTC, as YYYY-MM-DDThh:mm:ssZ |
 | `<subdomain>` | The subdomain of the Account |
-| `<op>` | `insert`, `update` or `delete`. `none` when parse-statement did not accept the statement |
-| `<entity>` | The entity name of the statement. `none` when parse-statement did not accept the statement |
+| `<op>` | `insert`, `update` or `delete`. `none` when resolve-statement did not accept the statement |
+| `<entity>` | The entity name of the statement. `none` when resolve-statement did not accept the statement |
 | `<id>` | The id of the record that was created, or the id that the statement gives, in capital letters, when it has the form of a RecordId. `none` in every other case |
 | `<result>` | `ok`, or the ErrorKind of the error |
 
@@ -681,7 +744,7 @@ POSTCONDITIONS:
 
 ERRORS:
 - bad_args: unknown parameter (A02); missing or empty statement (A03)
-- every error of parse-statement, insert-statement, update-statement and delete-statement, passed on unchanged
+- every error of resolve-statement, insert-statement, update-statement and delete-statement, passed on unchanged
 
 ## BEHAVIOR: tool-registration
 Constraint: required
@@ -726,11 +789,14 @@ DESCRIBE lists the entities; DESCRIBE features lists the fields of features.
 A workspace or project is a product; a milestone or version is a release; an objective is a goal.
 Search by word: SELECT id, name FROM features WHERE product = '{KEY}' AND name CONTAINS 'word'
 In name and description: SELECT id, name FROM features WHERE release = '{KEY}-R-3' AND (name CONTAINS 'word' OR description CONTAINS 'word')
-SELECT fields FROM entity [WHERE field = 'value' [AND ...]] [GROUP BY field] [ORDER BY field [DESC]] [LIMIT n]
+Search in all products: SELECT id, name FROM features WHERE name MATCH 'word'
+SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]
 DESCRIBE entity
 Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, users, statuses, me.
 id is the reference number of a record, for example '{KEY}-23'.
 Filter by parent: product = '{KEY}', release = '{KEY}-R-3', feature = '{KEY}-23', initiative = '{KEY}-S-1'.
+Two entities: SELECT f.name, r.name FROM features f JOIN releases r ON f.release = r.id WHERE f.product = '{KEY}'
+A list from another entity: SELECT name FROM features WHERE release IN (SELECT id FROM releases WHERE product = '{KEY}' AND parking_lot = false)
 Other conditions: !=, <, >, CONTAINS 'text', IS NULL. Count with COUNT(*).
 Custom fields are written custom.key. DESCRIBE entity lists them.
 Text goes in single quotes. Write an apostrophe inside text twice: 'Year''s end'.
@@ -1073,30 +1139,33 @@ result: ReadResult | AqlError
 ```
 
 PRECONDITIONS:
-- the statement comes from parse-statement: its entity is a catalog name, and every field in it is a catalog name or the name of a custom field of the entity
+- the statement comes from resolve-statement: its entity is a catalog name, and every field in it is a catalog name or the name of a custom field of the entity
 
 STEPS:
-1. Replace a Star item by fields. They are catalog fields. Custom fields come to a Star item only in step 6 a, for one record that the statement selects by its id field.
-   a. When the WHERE condition has a conjunct that compares the id field of the entity with `=`: all fields of the entity.
-   b. Otherwise: the default fields of the entity, followed by the other fields that the statement selects by name. Add note H01. Here a custom field is in the result only when the statement names it.
-   c. After the replacement, a field item that has the label and the field of an earlier item is left out, as parse-statement says for two equal items: `SELECT *, name` shows `name` once.
-2. Collect the used fields: the fields of the select items, of the WHERE condition, of GROUP BY and of ORDER BY. Custom fields are among them.
-3. Run plan-fetch with the statement and the used fields; on failure → the error of plan-fetch. plan-fetch returns the API records, the scope and the applied conjuncts. It also returns the total of a list that was not read to its end, and the mark that page 1 was read for a count only.
-4. Run convert-record for every API record, with the custom fields among the used fields.
-5. Keep each record for which evaluate-condition is true for the WHERE condition. A conjunct that the route has applied counts as true.
-6. Run build-rows with the kept records, the star custom fields, and the total and the count-only mark of plan-fetch. It returns the rows, count, total and truncated.
-   a. Star custom fields. There are some only when all of this is true: step 1 a applied, the statement has no aggregate item and no GROUP BY, and one record is kept. Then run custom-fields for the entity without a key; on failure → the error of custom-fields. The star custom fields are the custom fields of its result that the statement does not select by name and whose name is not a label of the statement. Their values are taken as step 4 of convert-record says, from the API record that step b names.
+1. Subqueries. Take each InQuery of the WHERE condition and of the HAVING condition, in the order of the statement. Run this BEHAVIOR for its subquery; on failure → the error of the subquery, with `in the subquery: ` before its message. In that run build-rows cuts the rows only at the LIMIT of the subquery: default_limit and max_limit do not apply. Then put an InList in the place of the InQuery. Its values are the values that the rows of the subquery have under their one label, in the order of the rows. A value is in the list once, and a row without a value adds nothing. The notes of the subquery are not part of the result. A subquery uses the lookups of the statement. The product list, the custom field definitions and the current user are read at most once for the statement and all its subqueries.
+2. Replace a Star item by fields. They are catalog fields. Custom fields come to a Star item only in step 8 a, for one record that the statement selects by its id field.
+   a. Without a join, when the WHERE condition has a conjunct that compares the id field of the entity with `=`: all fields of the entity.
+   b. Without a join in every other case: the default fields of the entity, followed by the other fields that the statement selects by name. Add note H01. Here a custom field is in the result only when the statement names it.
+   c. With a join: a Star item stands for the default fields of the first side, followed by the default fields of the second side. A SideStar item stands for the default fields of its side. The label of such a field is the qualifier of its side, a period and the name of the field: `f.id`. Add note H01 for each side that got fields in this way, the first side first.
+   d. After the replacement, a field item that has the label and the field of an earlier item is left out, as resolve-statement says for two equal items: `SELECT *, name` shows `name` once.
+3. Collect the used fields: the fields of the select items, of the WHERE condition, of GROUP BY, of the HAVING condition and of ORDER BY. Custom fields are among them. With a join the two fields of ON are used fields too.
+4. Without a join: run plan-fetch with the statement and the used fields; on failure → the error of plan-fetch. plan-fetch returns the API records, the scope and the applied conjuncts. It also returns the total of a list that was not read to its end, and the mark that page 1 was read for a count only.
+5. Without a join: run convert-record for every API record, with the custom fields among the used fields.
+6. Without a join: keep each record for which evaluate-condition is true for the WHERE condition. A conjunct that the route has applied counts as true.
+7. With a join: run join-records with the statement and the used fields; on failure → the error of join-records. It returns the kept pairs and the scope. The steps 4 to 6 do not apply. From here on a pair is a record of the statement: the value of a field is its value in the record of its side.
+8. Run build-rows with the kept records or pairs, the star custom fields, and the total and the count-only mark of plan-fetch, which a statement with a join does not have. It returns the rows, count, total and truncated.
+   a. Star custom fields. There are some only when all of this is true: step 2 a applied, the statement has no aggregate item and no GROUP BY, and one record is kept. Then run custom-fields for the entity without a key; on failure → the error of custom-fields. The star custom fields are the custom fields of its result that the statement does not select by name and whose name is not a label of the statement. Their values are taken as step 4 of convert-record says, from the API record that step b names.
    b. The API record for these values. For a record that plan-fetch read by its id route, it is the API record of the kept record. A product comes from the product list, which has no custom fields. When the list of star custom fields is not empty, read the kept product with one ApiGet on /products/{product}, with its NumericId. Its answer is the API record. NotFound → no star custom field has a value. Any other failure → the error that step 10 of plan-fetch gives for it.
    c. In every other case there are no star custom fields, and a Star item causes no request for custom field definitions.
-7. If truncated: add note H02.
-8. If no record was kept in step 5 and the statement has no aggregate item and no GROUP BY: add notes that explain the empty result, at most two. Go through the conjuncts that are a Comparison with a Text value, in the order of the statement. A `%` at the start or at the end of the value is ignored for these tests.
+9. If truncated: add note H02.
+10. If no record was kept in step 6 and the statement has no aggregate item and no GROUP BY: add notes that explain the empty result, at most two. Go through the conjuncts that are a Comparison with a Text value, in the order of the statement. A `%` at the start or at the end of the value is ignored for these tests.
    a. The id field of the entity with the operator `=`. This case applies when plan-fetch read the id route for the value of this conjunct. On products and on users it applies to every such conjunct, because their list is complete. If no record with that id was read, the conjunct gives H03. If the record was read, another condition is not true for it, and the conjunct gives H08.
    b. On products, the field `name` with a value that resolve-product finds gives H04.
    c. The field `name` with a value that has the form of a ReferenceNumber of the entity's kind gives H05.
    d. The field `name` with a value that has the form of a ReferenceNumber whose kind is a parent filter of the entity gives H06.
    e. Any other comparison of the field `name` with the operator `=` gives H07.
    f. On statuses, the field `entity` with the operator `=`, when the product has no status for the entity of the value, gives H09.
-9. Return the ReadResult with entity, scope, rows, count, total, truncated and notes.
+11. Return the ReadResult with entity, scope, rows, count, total, truncated and notes. With a join, entity has the names of the two entities, joined by a comma and a space.
 
 POSTCONDITIONS:
 - every row satisfies the WHERE condition of the statement
@@ -1104,11 +1173,15 @@ POSTCONDITIONS:
 - every selected field is in every row; a field without a value is null
 - a star custom field is in the row only when it has a value in the record
 - only ApiList and ApiGet were called
+- with a join, every row comes from one record of each entity, and the reference of the one record is the id of the other
+- a subquery is run before the first request for the records of the statement around it
 
 ERRORS:
 - every error of plan-fetch (scope, bad_product, wrong_kind, not_found, not_authorized, rate_limited, network, api_error), passed on unchanged; a list that comes without the custom fields of the statement is one of them (X05)
 - rate_limited, network, api_error: X01, X02, X03, from custom-fields for the star custom fields
 - not_authorized, rate_limited, network, api_error: X04, X01, X02, X03, from the reading of a product for its star custom fields
+- every error of join-records, passed on unchanged
+- every error of a subquery, with `in the subquery: ` before its message
 
 ## BEHAVIOR/INTERNAL: describe-statement
 Constraint: required
@@ -1193,7 +1266,7 @@ result: WriteResult | AqlError
 ```
 
 PRECONDITIONS:
-- the statement comes from parse-statement: the entity allows create and every field in it is a writable catalog field of the entity; parse-statement refuses a custom field in INSERT
+- the statement comes from resolve-statement: the entity allows create and every field in it is a writable catalog field of the entity; resolve-statement refuses a custom field in INSERT
 
 STEPS:
 1. If the statement gives no parent → bad_value, message W18.
@@ -1238,14 +1311,14 @@ result: WriteResult | AqlError
 ```
 
 PRECONDITIONS:
-- the statement comes from parse-statement: the entity allows update, every assigned field is a field that an UPDATE can set or a custom field that can be set, and every guard field is a field or a custom field of the entity
+- the statement comes from resolve-statement: the entity allows update, every assigned field is a field that an UPDATE can set or a custom field that can be set, and every guard field is a field or a custom field of the entity
 
 STEPS:
 1. The id must be a RecordId that the entity accepts. For comments: a NumericId. For every other entity: a ReferenceNumber of the entity's kind or a NumericId. A ReferenceNumber of another kind → wrong_kind, message K02. Any other value → wrong_kind, message K04. A ReferenceNumber is used in capital letters from here on.
 2. Call ApiGet on the id route of the entity. NotFound → not_found, message W20. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Rejected → api_error, message X03.
    MECHANISM: the record is read with one request by its id. The statement never lists records to find the record to change.
 3. Run convert-record for the record, with the custom fields that the statement uses.
-4. For each guard, in the order of the statement: run evaluate-condition for it on the record. A guard is a comparison with the operator "=", or the test for no value that parse-statement reads from `field = ''`. The first guard that is not true → guard_failed, message W29.
+4. For each guard, in the order of the statement: run evaluate-condition for it on the record. A guard is a comparison with the operator "=", or the test for no value that resolve-statement reads from `field = ''`. The first guard that is not true → guard_failed, message W29.
 5. Run check-write-values for the assigned fields with the product of the record; on failure → the error of check-write-values.
 6. If dry_run: return a WriteResult with the id, the assigned fields with their checked values, and the message "would update <singular> <id>". A checked value that is a TextList is shown as text, joined by a comma and a space. No write request is sent.
 7. Run write-request for the entity and the checked fields. Call ApiUpdate on the update route with that body. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. NotFound, when the statement assigns exactly one reference → not_found, message W25 for that reference. Any other failure → api_error, message W30.
@@ -1282,7 +1355,7 @@ result: WriteResult | AqlError
 ```
 
 PRECONDITIONS:
-- the statement comes from parse-statement: the entity allows delete and every guard field is a field or a custom field of the entity
+- the statement comes from resolve-statement: the entity allows delete and every guard field is a field or a custom field of the entity
 
 STEPS:
 1. Check the id as in update-statement, step 1 → wrong_kind, message K02 or K04.
@@ -1304,55 +1377,15 @@ ERRORS:
 - guard_failed: W29
 - not_authorized, rate_limited, network, api_error: X04, X01, X02, X03, W30
 
-## BEHAVIOR/INTERNAL: tokenize
-Constraint: required
-
-Splits the text of a statement into tokens.
-
-INPUTS:
-```
-text:    string
-lenient: Boolean    // second reading, see parse-statement
-```
-
-OUTPUTS:
-```
-tokens: list of (kind, value, position) | AqlError
-// kind: word | text | number | operator | punctuation
-// position: 1-based position of the first character of the token
-```
-
-PRECONDITIONS:
-- none
-
-STEPS:
-1. Skip white space, including line breaks. No white space is needed between an operator or a punctuation character and its neighbors.
-2. A text starts with an apostrophe (') or with a double quote (") and ends at the next occurrence of the same character. Inside a text:
-   a. the starting character written twice is one such character;
-   b. a backslash followed by `n` is a line break, a backslash followed by `t` is a tab, and a backslash followed by any other character is that character;
-   c. a line break is part of the text;
-   d. when lenient is true and the text started with an apostrophe: an apostrophe that directly follows a letter or a digit and is directly followed by a letter is part of the text.
-   If the input ends before the text ends → syntax, message S01.
-3. An operator is one of `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`. `<>` is read as `!=`.
-4. A punctuation character is one of `(`, `)`, `,`, `;`, `*`.
-5. A date without quotes is a text. It has four digits, `-`, two digits, `-` and two digits, and it is not directly followed by a letter, a digit, `_` or `-`.
-6. A number is an optional `-`, digits, and optionally `.` and digits, not directly followed by a letter, a digit, `_` or `.`.
-7. A word is a letter or `_`, followed by letters, digits, `_` and `.`. Keywords are words. They are recognized without regard to case.
-8. Any other character → syntax, message S02.
-
-POSTCONDITIONS:
-- with lenient false, an apostrophe ends a text unless it is doubled or follows a backslash
-
-ERRORS:
-- syntax: a text that is not closed (S01); an unexpected character (S02)
-
-## BEHAVIOR/INTERNAL: parse-statement
+## BEHAVIOR/INTERNAL: resolve-statement
 Constraint: required
 
 Reads the text of one statement and returns the statement with canonical
-entity and field names. A statement that is correct as written is read
-strictly. A statement that cannot be read strictly is read once more with
-an apostrophe inside a word taken as part of the text.
+entity and field names. libaql reads the text. It has the tokens, the
+grammar and the messages for a statement that cannot be read (see
+INTERFACES and DEPENDENCIES). This BEHAVIOR adds what libaql does not
+know: the names of the catalog, and the rules of this server for a
+statement that libaql has read.
 
 INPUTS:
 ```
@@ -1367,75 +1400,79 @@ statement: Statement | AqlError
 
 PRECONDITIONS:
 - text is not empty
+- allowed_kinds is select and describe, or it is insert, update and delete
 
 STEPS:
-1. If select is allowed and the text, without surrounding white space, quotes and semicolons, is a ReferenceNumber that has a kind → syntax, message S05.
-2. Strict reading: run tokenize with lenient false and parse the tokens with steps 4 to 9. If this succeeds, its result is the result.
-3. Second reading. It is made when step 2 failed with a syntax error and the text has an apostrophe directly between a letter or digit and a letter. Run tokenize with lenient true and parse the tokens with steps 4 to 9. If this succeeds, its result is the result. If it fails → the error of step 2.
-4. Take the kind from the first token.
-   a. SELECT or FROM: select.
-   b. The name of a function directly followed by `(`, or `*`: select. The statement is read as if SELECT stood before it.
-   c. DESCRIBE: describe. INSERT: insert. UPDATE: update. DELETE: delete.
-5. If the kind is not allowed. A write kind where only select and describe are allowed → syntax, message S07. Select or describe where only write kinds are allowed → syntax, message W01.
-6. If the first token gives no kind.
-   a. Where select is allowed: one word alone that resolve-names accepts as an entity → syntax, message S06. Anything else → syntax, message S04.
-   b. Where only write kinds are allowed → syntax, message W02.
-7. Parse the statement by the form of its kind (below). Every entity word and field word goes through resolve-names; on failure → the error of resolve-names.
-8. After the statement, one `;` may follow. Any further token is an error.
-   a. For a read statement → syntax, message S03. What was expected is "the end of the statement, or WHERE, GROUP BY, ORDER BY, LIMIT in this order".
-   b. For a describe statement → syntax, message S14.
-   c. For a write statement → syntax, message W03.
-9. Constructs outside the forms below are refused. JOIN → syntax, message S08. HAVING → syntax, message S09. OFFSET, or a second number after LIMIT → syntax, message S10. SELECT inside parentheses → syntax, message S11. Anything else → syntax, message S03.
+1. An id alone. This step applies when select is allowed. Take the text without surrounding white space, quotes and semicolons. If it has at most MaxIdEcho characters and is a ReferenceNumber that has a kind → syntax, message S05.
+2. Run ParseStatement of libaql with the text, the allowed kinds and the guide of step 3. If it returns an error:
+   a. An entity alone. If select is allowed and the text, without surrounding white space, is a word that resolve-names accepts as an entity → syntax, message S06.
+   b. In every other case → the error of libaql. Its message is not changed.
+3. The guide. Its entities are the names of the catalog entities, in catalog order. Its example is the example statement of features, with {KEY} replaced by the ExampleKey.
+   MECHANISM: the ExampleKey is chosen only when a message shows the example. Run ParseStatement first with the example in which {KEY} is not replaced. When the message of its error has that text, choose the ExampleKey (see choose-example-key) and run ParseStatement again with the example of this step. The error of the second run is then the error of libaql.
+4. Resolve the Statement of libaql by the rules of its kind (below). Every entity word and every field word goes through resolve-names; on failure → the error of resolve-names.
+5. A rule below can say that the statement is "refused at" a Word, an Aggregate or a QuotedLabel with a text. This is the error of RefuseAt of libaql. RefuseAt gets the text and the kind of the statement, and the position of that Word, Aggregate or QuotedLabel. Its what is the text of the rule, and its guide is the guide of step 3. The texts have the IDs F01 to F17 in error-messages. For a write statement the message shows no example, and the ExampleKey is not chosen for it.
 
-Form of a read statement:
+Rules for a describe statement:
 
-```
-[SELECT [DISTINCT] item {, item}] FROM entity [[AS] alias]
-    [WHERE condition]
-    [GROUP BY field {, field}]
-    [ORDER BY key [ASC | DESC] {, key [ASC | DESC]}]
-    [LIMIT n]
+- The Word of DESCRIBE is an entity word. Without a Word the statement has no entity.
 
-item       = * | field [AS label] | function ( * | [DISTINCT] field ) [AS label]
-function   = COUNT | SUM | AVG | MIN | MAX
-label      = word | text
-key        = field | label | function ( * | [DISTINCT] field )
-condition  = condition OR condition | condition AND condition
-           | NOT condition | ( condition ) | comparison
-comparison = field operator value
-           | field IS [NOT] NULL
-           | field [NOT] IN ( value {, value} )
-           | field [NOT] CONTAINS value
-           | field [NOT] LIKE value
-           | field [NOT] BETWEEN value AND value
-value      = text | number | TRUE | FALSE | NULL
-```
+Rules for a read statement. The sides and the names:
 
-Rules for a read statement:
+- The entity of the source is the first side. The entity of the source of a join is the second side. Both are entity words.
+- The qualifier of a side is its alias as the statement writes it. A side without an alias has the name of its entity as its qualifier.
+- In a statement with a join the two qualifiers must differ, without regard to case. Otherwise the statement is refused at the entity Word of the join, with text F14.
+- Without a join every field word is a field word of the first side. A qualifier before a field (`f.name`, `features.name`) is ignored, and `alias.*` is `*`.
+- With a join a field word with a qualifier belongs to the side that has this qualifier, without regard to case. When no side has it, the qualifier can also be a word that resolve-names accepts as the entity of exactly one side. Any other qualifier → bad_name, message N08. `t.*` is the SideStar of the side with the qualifier t.
+- With a join a field word without a qualifier belongs to the side whose entity has the field: resolve-names accepts the word for that entity. A word that both sides accept → bad_name, message N09. A word that no side accepts → bad_name, message N10. An error of a request that resolve-names makes for such a word is the error of the statement.
+- The part `custom.` of a custom field word is not a qualifier. It belongs to the word and to its label: without a join the label of `f.custom.priority` is `custom.priority`.
 
-- Without SELECT, the item is `*`.
-- NOT binds stronger than AND, and AND binds stronger than OR.
-- `field = NULL` is read as `field IS NULL`, and `field != NULL` as `field IS NOT NULL`.
-- `field = ''` is read as `field IS NULL`, and `field != ''` as `field IS NOT NULL`. No field has empty text as its value: evaluate-condition takes empty text as no value.
-- In an IN list, NULL and empty text stand for a field without a value (see evaluate-condition, step 3).
-- The value of a comparison with `=`, `!=`, `<`, `<=`, `>`, `>=`, IN or BETWEEN must fit the type of its field, as the table of values in a condition says (below). A custom field has the field type of its kind (see custom-fields). A value that does not fit → bad_value, message V01. `<`, `<=`, `>`, `>=` or BETWEEN on a field of the type boolean → bad_value, message V02. The check needs no record, and it is made before the first request for records. CONTAINS and LIKE take any text.
-- `field BETWEEN a AND b` is read as `field >= a AND field <= b`.
-- NOT before IN, CONTAINS, LIKE or BETWEEN negates that comparison.
-- The label of a field item is the word as the statement writes it, without a qualifier, or the label after AS. The label of an aggregate item is the label after AS, or the function name in capital letters with its argument in parentheses as written: `COUNT(*)`, `COUNT(name)`, `COUNT(DISTINCT status)`.
-- `COUNT(1)` and COUNT with the name of an entity as its argument are read as `COUNT(*)`. Their label is `COUNT(*)`.
-- `*` is the argument of COUNT only, and it does not follow DISTINCT. `*` in SUM, AVG, MIN or MAX → syntax, message S03. What was expected is `a field inside <FUNCTION>( )`. `*` after DISTINCT → syntax, message S03. What was expected is `a field after DISTINCT`.
-- A label after AS is a word that is not a keyword, or a text that is not empty. It is used as the statement writes it.
+The join:
+
+- The two Words of ON are field words. One of them must be a reference to the other side. A reference is a field of the type reference whose kind is the kind of the other entity. A field of the type key is a reference when the other entity is products. The other Word must be the id field of that other side. The two Words can stand in either order.
+- Two entities without such a reference in either direction: the statement is refused at the entity Word of the join. The text is F15 when the first entity has a reference to another entity or another entity has one to it. Otherwise it is F16.
+- Any other pair of Words after ON: the statement is refused at the first Word of ON, with text F17.
+
+The select items and their labels:
+
+- libaql gives the item `*` for a statement without SELECT. It gives `COUNT(*)` and `COUNT(1)` as an Aggregate without an argument.
+- COUNT with an argument that is no field of a side and that resolve-names accepts as the entity of a side is read as `COUNT(*)` too. The label of all three is `COUNT(*)`.
+- The label of a field item is the label after AS. Without AS it is the word as the statement writes it: without a join without its qualifier, and with a join with its qualifier.
+- The label of an aggregate item is the label after AS, or the function name in capital letters with its argument in parentheses as written: `COUNT(*)`, `COUNT(name)`, `COUNT(DISTINCT status)`.
+- A label after AS is used as the statement writes it. An empty label is refused at the operand of its item, with text F04.
 - A row has each label once. A select item that has the label and the content of an earlier item is left out. The content of an item is its field, or its function with its argument: `SELECT id, id` is read as `SELECT id`, and `COUNT(1)` after `COUNT(*)` is left out. Labels are compared as they are written: `id` and `ID` are two labels. A field that GROUP BY names a second time, in any spelling, is left out in the same way.
 - Two select items with the same label and different content → syntax, message S15.
-- A label after AS must not be the name of another field that the row can show. There are two cases, and both → syntax, message S16. First: the label is the name of a field of GROUP BY that the statement does not select; build-rows shows that field under its name. Second: the statement has a Star item, and the label is the name of a field of the entity that is not the field of its own item.
-- A key of ORDER BY is a field, a label of a select item or an aggregate. A label stands for its select item. A word that is a label of the statement and also a field word is the label. An aggregate key does not have to be a select item.
-- In a statement with an aggregate item or GROUP BY, a key that is a field must be a field of GROUP BY or a selected field. Any other field → syntax, message S03. What was expected is `a field of GROUP BY, a selected field or an aggregate after ORDER BY`.
-- In a statement without an aggregate item and without GROUP BY, an aggregate key → syntax, message S03. What was expected is `a field name`.
-- A qualifier before a field (`f.name`, `features.name`) is ignored, and `alias.*` is `*`.
-- The part `custom.` of a custom field word is not a qualifier. It belongs to the word and to its label: the label of `f.custom.priority` is `custom.priority`.
-- A word directly followed by `(` that is not one of the five functions → syntax, message S12.
-- A word that is not a keyword, where a value is expected → syntax, message S13.
-- LIMIT takes a whole number that is not negative.
+- A label after AS must not be the name of another field that the row can show. There are two cases, and both → syntax, message S16. First: the label is the name of a field of GROUP BY that the statement does not select; build-rows shows that field under its name. Second: the statement has a Star item, and the label is the name of a field of the entity that is not the field of its own item. With a join both cases are about the labels that such a field gets: the qualifier of its side, a period and the name of the field.
+
+The conditions:
+
+- libaql gives `field = NULL` as a NullTest, `field BETWEEN a AND b` as the two comparisons `field >= a` and `field <= b`, and NOT before IN, CONTAINS, LIKE, BETWEEN or MATCH as a Negation.
+- `field = ''` is read as `field IS NULL`, and `field != ''` as `field IS NOT NULL`. No field has empty text as its value: evaluate-condition takes empty text as no value.
+- In an IN list, NULL and empty text stand for a field without a value (see evaluate-condition, step 3).
+- The value of a comparison with `=`, `!=`, `<`, `<=`, `>` or `>=`, and each value of an IN list, must fit the type of its field, as the table of values in a condition says (below). A custom field has the field type of its kind (see custom-fields). A value that does not fit → bad_value, message V01. `<`, `<=`, `>` or `>=` on a field of the type boolean → bad_value, message V02. The check needs no record, and it is made before the first request for records. CONTAINS, LIKE and MATCH take any text.
+- IN with a subquery. The subquery is a read statement of its own, and the rules for a read statement apply to it. A qualifier of the statement around it means nothing in it. read-statement runs the subquery first and puts its values in its place.
+
+MATCH:
+
+- `name MATCH 'text'` is a search that Aha! answers (see plan-fetch, step 1 e). The operand must be the field `name`, in any spelling that resolve-names accepts. Its entity must have name search. The MATCH must be a conjunct of the WHERE condition, and the conjuncts of one side have at most one. The text must not be empty.
+- The statement is refused at the operand of the MATCH in these cases. The first case that applies gives the text:
+
+| Case | Text |
+|---|---|
+| The MATCH is in a HAVING condition | F11 |
+| The entity of the operand has no name search | F09 |
+| The operand is not the field `name` | F08 |
+| The MATCH is no conjunct of the WHERE condition: it is under OR or under NOT, or it has NOT before it | F10 |
+| The text is empty | F13 |
+| An earlier conjunct of the same side is a MATCH | F12 |
+
+GROUP BY, HAVING and ORDER BY:
+
+- A statement with HAVING must have GROUP BY or an aggregate item. Otherwise it is refused at the first operand of the HAVING condition, with text F06.
+- An operand of the HAVING condition is an aggregate, a label of a select item or a field of GROUP BY. A label stands for its select item. A Word that is a label of the statement and also a field word is the label. Any other Word is refused at that Word, with text F07. An aggregate in HAVING does not have to be a select item.
+- A value in the HAVING condition must fit its operand, as in the WHERE condition. The result of COUNT, SUM and AVG is a number, and the result of MIN and MAX has the type of its field.
+- A key of ORDER BY is a field, a label of a select item or an aggregate. A label stands for its select item. A Word that is a label of the statement and also a field word is the label. A QuotedLabel must be a label of the statement; otherwise the statement is refused at it, with text F03. An aggregate key does not have to be a select item.
+- In a statement with an aggregate item or GROUP BY, a key that is a field must be a field of GROUP BY or a selected field. Any other field is refused at the key, with text F01.
+- In a statement without an aggregate item and without GROUP BY, an aggregate key is refused at the key, with text F02.
 
 Values in a condition:
 
@@ -1453,45 +1490,28 @@ of the second. `Z`, or an offset of the form +hh:mm or -hh:mm, can end the
 text. Without `Z` and without an offset the timestamp is in UTC. NULL fits
 every type.
 
-Form of a describe statement:
-
-```
-DESCRIBE [entity]
-```
-
-Forms of a write statement:
-
-```
-INSERT INTO entity ( column {, column} ) VALUES ( value {, value} )
-UPDATE entity SET field = value {, field = value} WHERE id = value {AND field = value}
-DELETE FROM entity WHERE id = value {AND field = value}
-
-value = text | number | TRUE | FALSE
-```
 
 Rules for a write statement:
 
 - The entity goes through resolve-names. An unknown entity → bad_name, message W12. An entity without any operation → bad_name, message W13. An entity that does not have the operation of the statement → bad_name, message W14.
-- INSERT has one row of values. A second row → syntax, message W07. A different number of columns and values → syntax, message W08.
+- libaql gives an INSERT with one row of values and with one value for each column. No value of a write statement is NULL.
 - A column of INSERT is the parent when it is `parent`, the name of the parent kind of the entity, or another name of the parent field of the entity. The parent given twice with different values → syntax, message W09.
 - A write statement sets each field once, whatever the spelling: `title` is `name`, and in an UPDATE of a feature `parent` is `release`. A column of INSERT or an assigned field of UPDATE that names the field of an earlier column or assignment → syntax, message W33. A custom field counts in the same way. The parent of INSERT has the rule of W09 instead: the parent given twice with one value is one parent. A guard may name a field that the statement assigns.
 - A column or an assigned field that is the id field of the entity → bad_name, message W15. A column or an assigned field that is unknown or not writable → bad_name, message W16. An assigned field of UPDATE that is writable in INSERT only → bad_name, message W16.
 - An assigned field of UPDATE can be a custom field of the entity. A column or an assigned field that is a custom field of a kind that cannot be set → bad_name, message W16. Every other custom field as a column of INSERT → bad_name, message W31: a custom field is set with UPDATE only.
-- An assignment is `field = value`. Anything between the value and the next `,` or WHERE → syntax, message W10.
-- UPDATE and DELETE need a WHERE clause; without it → syntax, message W04.
-- The first condition of the WHERE clause must compare the id field of the entity with `=`. The id field may have any spelling that resolve-names accepts. Any other first condition → syntax, message W05. The value must be a text or a number; otherwise → syntax, message W03.
-- Each further condition must be joined with AND and have the form `field = value`. OR, NOT or parentheses → syntax, message W05. Another operator → syntax, message W06. A field that is not a field of the entity → bad_name, message W17. A custom field of the entity is a field of the entity here. These conditions are the guards of the statement. The value of a guard must fit the type of its field, as the table of values in a condition says; otherwise → bad_value, message V01. A guard `field = ''` is read as `field IS NULL`: it is true when the field has no value.
-- NULL as a value → syntax, message W11. A word that is not a keyword, where a value is expected → syntax, message S13.
-- Any other departure from the forms → syntax, message W03.
+- libaql gives the WHERE clause of UPDATE and DELETE as guards. Each guard is one `field = value`, and the guards are joined with AND.
+- The first guard must name the id field of the entity. The id field may have any spelling that resolve-names accepts. Any other first guard → the error of RefuseWithoutId of libaql. The value of this guard is the id of the record, and it must be a text or a number. With TRUE or FALSE the statement is refused at the Word of the guard, with text F05.
+- The field of each further guard must be a field of the entity; otherwise → bad_name, message W17. A custom field of the entity is a field of the entity here. The value of a guard must fit the type of its field, as the table of values in a condition says; otherwise → bad_value, message V01. A guard `field = ''` is read as `field IS NULL`: it is true when the field has no value.
 
 POSTCONDITIONS:
 - the returned statement has canonical entity and field names only
-- a text that can be read strictly is never read differently by the second reading
-- no input is left after the statement
+- an error of libaql is returned with its message as libaql wrote it
+- except for step 1, no rule of this BEHAVIOR refuses a text that libaql has not read
+- a statement that is read without an error causes no request for the ExampleKey
 
 ERRORS:
-- syntax: S03 to S16, W01 to W11 and W33, and S01 and S02 from tokenize
-- bad_name: W12 to W17 and W31, and N01 to N07 from resolve-names
+- syntax: S05 and S06; every error of ParseStatement, of RefuseAt and of RefuseWithoutId of libaql; S15, S16, W09 and W33
+- bad_name: W12 to W17 and W31; N08 to N10; and N01 to N07 from resolve-names
 - bad_value: a value in a condition or in a guard that does not fit the type of its field (V01), and an ordering operator on a boolean field (V02)
 - rate_limited, network, api_error: X01, X02, X03, when resolve-names needs the custom field definitions and they cannot be read
 
@@ -2114,7 +2134,7 @@ writing: Boolean               // the word is part of a write statement
 OUTPUTS:
 ```
 name: EntityName | FieldName | none | AqlError
-// none only when writing is true. The write rules of parse-statement then
+// none only when writing is true. The write rules of resolve-statement then
 // give the message (W12, W16 or W17).
 ```
 
@@ -2198,7 +2218,8 @@ request per page and never one request per record.
 
 INPUTS:
 ```
-statement:   ReadStatement
+statement:   ReadStatement    // of one entity: a statement without a join,
+                              // or a side statement of join-records
 used_fields: set of FieldName
 ```
 
@@ -2217,11 +2238,12 @@ PRECONDITIONS:
 - the statement has catalog names only
 
 STEPS:
-1. Entities with a fixed source. For them the steps 2 to 7 do not apply.
+1. Statements with a fixed source. For them the steps 2 to 7 do not apply.
    a. me: one ApiGet on /me. Scope: "current user".
    b. products: the product list, as resolve-product reads it. Scope: "all products". When used_fields has the field `description` or a custom field, the parameter `fields` of this reading also names `description` or `custom_fields`, and step 8 e applies to the custom fields. This reading is the product list of the statement: the statement does not read the list a second time.
    c. users: the list /users, read as step 8 says. Scope: "all users".
    d. statuses: the WHERE condition must have a conjunct `product = value`; otherwise → scope, message C01. Run resolve-product with hints for the value; on failure → the error of resolve-product. Call ApiGet on /products/{product} and ApiGet on /products/{product}/workflows, both with the NumericId of the product. The record of the product names the workflow of each record kind, and the entity statuses says which records the two answers give. Scope: "product <KEY>". The conjunct is applied.
+   e. A WHERE condition with a MATCH conjunct: the account-wide list of the entity with the parameter `q`, read as step 8 says. `q` has the text of the MATCH. Scope: "all products". The MATCH conjunct is applied, and no other conjunct is. Aha! answers the search: the server does not compare the name of a record with the text.
 2. Route by an id or a parent. Go through the read routes of the entity in catalog order and leave out the route of the field `product`. Take the first route whose field a conjunct of the WHERE condition compares with `=`. When several conjuncts compare that field, take the first in the order of the statement. Read the route as step 3 says. The conjunct is applied.
 3. Reading one route for one value.
    a. Field `id`: the value must be a ReferenceNumber of the entity's kind or a NumericId. For comments it must be a NumericId. Any other value → wrong_kind, with the message that step 4 gives. Call ApiGet on the id route. NotFound gives no record and no error. Scope: "<singular> <id>". The id is written as the record has it. When there is no record, it is the id of the statement in capital letters.
@@ -2247,13 +2269,13 @@ STEPS:
    b. When the entity has name search, look for a conjunct `name = text` or `name CONTAINS text` with a text that is not empty. The text of the first such conjunct is sent with the list request as the parameter `q`. This conjunct is not applied: read-statement still evaluates it on every record.
    c. Read the account-wide list. Scope: "all products".
 8. Reading a list. Request it page by page with per_page = PageSize, from page 1 on, every page once.
-   a. Count only. It applies when the select items are one `COUNT(*)` and nothing else, the statement has no GROUP BY, and every conjunct of the WHERE condition is applied. Request page 1 only. `total` is its total_records and count_only is true.
-   b. Early end. It applies when every conjunct of the WHERE condition is applied and the statement has no ORDER BY, no GROUP BY, no DISTINCT and no aggregate item. Stop when enough records are read. Enough is the LIMIT of the statement, and default_limit without a LIMIT; it is never more than max_limit. When the list was not read to its end, `total` is its total_records.
+   a. Count only. It applies when the select items are one `COUNT(*)` and nothing else, the statement has no GROUP BY and no HAVING, and every conjunct of the WHERE condition is applied. Request page 1 only. `total` is its total_records and count_only is true.
+   b. Early end. It applies when every conjunct of the WHERE condition is applied and the statement has no ORDER BY, no GROUP BY, no DISTINCT and no aggregate item. Stop when enough records are read. Enough is the LIMIT of the statement, and default_limit without a LIMIT; it is never more than max_limit. In a subquery enough is the LIMIT of the subquery, and without a LIMIT this step does not apply. When the list was not read to its end, `total` is its total_records.
    c. Too many pages. When page 1 reports more than max_pages pages, and neither a nor b ends the reading on page 1 → scope, message C02. No further page is requested.
-   d. In every other case read the list to its last page.
+   d. In every other case read the list to its last page. A side statement of join-records is always read in this way.
    e. Custom fields. When used_fields has a custom field, the parameter `fields` also names `custom_fields`. When page 1 then has records and none of them has the member `custom_fields` → api_error, message X05. No further page is requested. The server does not deliver such records with empty custom fields, and it does not read them one by one.
    MECHANISM: every list request has the parameter `fields`. It has the API sources of all fields of the entity that are not heavy, and of the heavy fields among used_fields. Of a source with a dot it has the part before the dot (see INTERFACES). It has `custom_fields` only when used_fields has a custom field. One request per page delivers complete records. No request is sent per record of a list.
-9. Lookups for the evaluation. When the WHERE condition compares a field of the type user with `me`, `myself` or `current_user`, read the current user with one ApiGet on /me. For a custom field of the kind users, one part of a value with commas that is such a word counts in the same way (evaluate-condition, step 11 c). When it compares a field of the type key outside the applied conjuncts, take the product list as resolve-product does. Each lookup is read at most once per statement.
+9. Lookups for the evaluation. When the WHERE condition or the HAVING condition compares a field of the type user with `me`, `myself` or `current_user`, read the current user with one ApiGet on /me. For a custom field of the kind users, one part of a value with commas that is such a word counts in the same way (evaluate-condition, step 11 c). When it compares a field of the type key outside the applied conjuncts, take the product list as resolve-product does. Each lookup is read at most once per statement.
 10. A request of the steps 1 to 9 that fails in another way than the steps say: NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Any other failure → api_error, message X03. No partial result is returned.
 
 POSTCONDITIONS:
@@ -2271,6 +2293,58 @@ ERRORS:
 - not_found: a parent that does not exist (K07)
 - not_authorized, rate_limited, network, api_error: X04, X01, X02, X03
 - api_error: a list that comes without the custom fields that the request asked for (X05)
+
+## BEHAVIOR/INTERNAL: join-records
+Constraint: required
+
+Reads the two entities of a statement with a join and returns the pairs of
+records that belong together. Each entity is read once. The side that the
+WHERE condition narrows is read first. Its records then say which records
+of the other side are needed, so that the other side needs no condition of
+its own.
+
+INPUTS:
+```
+statement:   ReadStatement        // with a join; Star items are replaced,
+                                  // and subqueries are lists
+used_fields: set of ReadField
+```
+
+OUTPUTS:
+```
+pairs: List<Pair>
+scope: string
+or AqlError
+
+Pair := one record of the first side and one record of the second side,
+        each as convert-record returns it
+```
+
+PRECONDITIONS:
+- the statement comes from resolve-statement: one field of ON is a reference to the other side, and the other field of ON is the id field of that side
+
+STEPS:
+1. The conjuncts of a side are the conjuncts of the WHERE condition whose fields all belong to that side. A conjunct with fields of both sides belongs to no side.
+2. The side statement of a side reads the entity of that side alone. Its select items are the used fields of the side, and its WHERE condition has the conjuncts of the side. It has no GROUP BY, no HAVING, no ORDER BY, no DISTINCT and no LIMIT. plan-fetch reads every list of a side statement to its end: its steps 8 a and 8 b do not apply.
+3. The order of the two readings. There are three cases for the way in which plan-fetch reads a side statement. Case 1 is a route of its steps 1 to 6. Case 2 is the account-wide list of its step 7. Case 3 is no route: the error C01. The case of a side follows from its entity and from the forms of its conjuncts. No value is checked for it, and no request is made. The side with the lower case number is read first. When both sides have the same case, the first side is read first.
+4. Read the side that step 3 puts first. Run plan-fetch with its side statement; on failure → the error of plan-fetch. Run convert-record for its records. Keep each record for which evaluate-condition is true for the conjuncts of the side.
+5. The values of the join. Take the value that each kept record has in the field of ON of its side. A record without a value there gives none. Each value is taken once, in the order of the records.
+6. If step 5 gives no value, there is no pair. The other side is not read, and the scope is the scope of step 4.
+7. Read the other side. When it has case 1 of step 3, its side statement stays as it is. Otherwise add one conjunct to its side statement: `field IN (values)`, with the field of ON of this side and the values of step 5. Run plan-fetch with the side statement; on failure → the error of plan-fetch. A list of at most MaxInValues values is the route of the side (plan-fetch, step 5). A longer list is no route: plan-fetch then reads the account-wide list of the side, or it returns the error C01. Run convert-record for the records and keep them as in step 4.
+8. The pairs. Take a kept record of the side with the reference and a kept record of the other side. They are a pair when the value of the reference is the id of the other record. The two are compared as evaluate-condition compares the id field with a text, so the other spellings of an id count. The pairs are in the order of the records of the first side. The pairs of one such record are in the order of the records of the second side.
+9. Keep each pair for which evaluate-condition is true for the WHERE condition. A conjunct that a route has applied counts as true.
+10. The scope is the scope of the first side, a comma, a space and the scope of the second side.
+11. The two readings share the lookups of the statement (plan-fetch, step 9), and a conjunct that belongs to no side gets its lookups in the same way. The product list, the custom field definitions and the current user are read at most once.
+
+POSTCONDITIONS:
+- every pair has one record of each side, and the reference of the one is the id of the other
+- every pair satisfies the WHERE condition of the statement
+- every such pair of the two entities is in the result
+- plan-fetch ran at most once for each side
+- only ApiList and ApiGet were called
+
+ERRORS:
+- every error of plan-fetch for one of the two sides, passed on unchanged
 
 ## BEHAVIOR/INTERNAL: convert-record
 Constraint: required
@@ -2329,11 +2403,11 @@ ERRORS:
 Constraint: required
 
 Decides whether one record satisfies a condition. Every form of condition
-that parse-statement accepts is evaluated. No form is skipped.
+that resolve-statement accepts is evaluated. No form is skipped. Aha! alone answers a MATCH (step 13).
 
 INPUTS:
 ```
-record:    the output of convert-record
+record:    the output of convert-record; with a join a pair of them (step 12)
 condition: Condition
 entity:    EntityName
 lookups:   the current user and the product list, where they were read
@@ -2346,8 +2420,8 @@ result: Boolean
 ```
 
 PRECONDITIONS:
-- every field of the condition is a field of the record
-- every value of the condition fits the type of its field: parse-statement has checked it against the table of values in a condition
+- every field of the condition is a field of the record, or with a join of the record of its side
+- every value of the condition fits the type of its field: resolve-statement has checked it against the table of values in a condition. The values of a list from a subquery or from a join are not checked (step 15)
 - the lookups that the condition needs were read; update-statement and delete-statement read them in the same way before they check their guards, and a failed request there is the error of plan-fetch, step 10
 
 STEPS:
@@ -2377,6 +2451,10 @@ STEPS:
    c. For a users field, step 4 a applies to each value of the statement: `me` stands for the current user. A value is compared with the e-mail address, the name and the NumericId of each user of the field.
    d. `!=` is true when `=` is not true, and IN is true when `=` is true for one value of its list.
    e. The steps 2, 8 and 9 are not changed for such a field. The test for no value, CONTAINS, LIKE and the operators `<`, `<=`, `>` and `>=` work on the joined text, and CONTAINS also on the other spellings. GROUP BY, ORDER BY and DISTINCT use the joined text.
+12. A pair of a statement with a join (see join-records). The value of a field is its value in the record of its side. Its type and its other spellings come from that record too.
+13. A MATCH comparison is true. Aha! has answered it: plan-fetch read only the records that the search of Aha! found (plan-fetch, step 1 e).
+14. A group of a statement with HAVING (see build-rows, step 2 e). The value of an aggregate is its result for the group, and the value of a field is its value in the first record of the group. The result of COUNT, SUM and AVG is compared as a number. The result of MIN and MAX is compared as a value of the type of its field.
+15. A list that comes from a subquery or from a join can have a value that does not fit the type of the field. Such a value equals no value of the field.
 
 POSTCONDITIONS:
 - the result depends only on the record, the condition and the lookups
@@ -2395,7 +2473,7 @@ result: grouping, aggregates, order, DISTINCT and limits.
 INPUTS:
 ```
 statement:  ReadStatement     // Star already replaced by fields
-records:    the kept records, in the order in which they were read
+records:    the kept records, in the order in which they were read; with a join the kept pairs
 star_custom: List<CustomField>   // the star custom fields of read-statement,
                                  // with their values in the kept record;
                                  // empty in most statements
@@ -2419,12 +2497,13 @@ STEPS:
 2. Grouped result: when the statement has an aggregate item or GROUP BY.
    a. The group fields are the fields of GROUP BY, followed by the selected fields that are not among them. `SELECT status, COUNT(*) FROM features` groups by status without GROUP BY.
    b. Records with equal values in all group fields are one group. Text values are equal when their comparison forms are equal (see evaluate-condition). Records without a value in a group field are one group for that field. The groups are in the order of their first record. Without group fields all records are one group, and there is one group also when there is no record.
-   c. One row per group. First the group fields that the statement does not select, under their field names. Then the select items in the order of the statement: a field item has the value of the first record of the group, and an aggregate item has its result.
+   c. One row per group. First the group fields that the statement does not select, under their field names. With a join such a field is under the qualifier of its side, a period and its name. Then the select items in the order of the statement: a field item has the value of the first record of the group, and an aggregate item has its result.
    d. COUNT(*) is the number of records of the group. COUNT(field) is the number of records with a value in the field. COUNT(DISTINCT field) is the number of different values. SUM and AVG use the values that are numbers. MIN and MAX use the order of step 4. Without a value the result is null, and 0 for COUNT. A result that is a whole number is written without decimals; every other result is rounded to two decimals.
+   e. HAVING. Keep the groups for which evaluate-condition is true for the HAVING condition (evaluate-condition, step 14). Only these groups give rows.
 3. Plain result: when the statement has no aggregate item and no GROUP BY. Sort the records as step 4 says. Make one row per record with the select items in the order of the statement, each under its label. With DISTINCT, leave out a row that equals an earlier row in all values.
    a. Star custom fields. After the select items, the row gets every star custom field that has a value in the record. Each one is under the name of the field, and they are in the order of these names. A star custom field without a value is not in the row.
-4. ORDER BY. Sort by the first key. Rows that are equal in it are sorted by the next key, and so on. Rows that are equal in all keys keep their order. A key is a field, the label of a select item, or an aggregate, as parse-statement accepts it. A label stands for its select item. In a grouped result an aggregate key is computed for each group, also when the statement does not select it. Numbers come before text. Numbers are sorted by value. Text is sorted by its comparison form, character by character. Where both texts have a run of digits at the same place, the two runs are compared as numbers of any length: `DEMO-9` comes before `DEMO-10`. Two texts that this order does not separate are sorted character by character. A row without a value in the key comes last, with ASC and with DESC. A grouped result is sorted after step 2.
-5. Limits. The limit is the LIMIT of the statement, and default_limit without a LIMIT. It is never more than max_limit. rows are the first rows up to the limit, and count is their number.
+4. ORDER BY. Sort by the first key. Rows that are equal in it are sorted by the next key, and so on. Rows that are equal in all keys keep their order. A key is a field, the label of a select item, or an aggregate, as resolve-statement accepts it. A label stands for its select item. In a grouped result an aggregate key is computed for each group, also when the statement does not select it. Numbers come before text. Numbers are sorted by value. Text is sorted by its comparison form, character by character. Where both texts have a run of digits at the same place, the two runs are compared as numbers of any length: `DEMO-9` comes before `DEMO-10`. Two texts that this order does not separate are sorted character by character. A row without a value in the key comes last, with ASC and with DESC. A grouped result is sorted after step 2.
+5. Limits. The limit is the LIMIT of the statement, and default_limit without a LIMIT. It is never more than max_limit. In the run of a subquery the limit is the LIMIT of the subquery alone, and without it no row is cut (read-statement, step 1). rows are the first rows up to the limit, and count is their number.
 6. total has a value in two cases. When step 5 cut rows, it is the number of rows before the cut. When plan-fetch did not read the list to its end, it is list_total.
 7. truncated is true when total has a value and the statement did not ask for the cut: it has no LIMIT, or a LIMIT above max_limit.
 
@@ -2624,7 +2703,11 @@ Constraint: required
 
 The texts of all errors and notes. A language model learns from an error
 what to write next. Every message therefore lists the valid names or
-values, or shows a statement that parse-statement accepts.
+values, or shows a statement that resolve-statement accepts.
+
+The messages for a statement that cannot be read are in the specification
+of libaql. libaql returns them, and this BEHAVIOR does not repeat them.
+This is also true for the messages that RefuseAt and RefuseWithoutId return.
 
 INPUTS:
 ```
@@ -2664,10 +2747,6 @@ Placeholders that several messages use:
 | `<field list>` | The names of all fields of the entity |
 | `<writable list>` | The names of the writable fields of the entity. A field that is writable in INSERT only has ` (INSERT only)` after its name |
 | `<changeable list>` | The names of the entities that have an operation |
-| `<read form>` | `SELECT fields FROM entity [WHERE field = 'value' [AND ...]] [GROUP BY field] [ORDER BY field [DESC]] [LIMIT n]` |
-| `<write forms>` | The three form lines of the description of `execute`, joined by a space, a vertical bar and a space |
-| `<where>` | `the end of the statement`, or `position <n> (<text>)` with the position of the token that cannot be read and the next 24 characters of the statement from there, without surrounding white space |
-| `<apostrophe hint>` | Empty, unless the statement has an apostrophe directly between a letter or digit and a letter. Then: ` The text contains an apostrophe (<word>). Inside text, write an apostrophe twice: <word doubled>`. `<word>` is the run of characters without a space around the first such apostrophe, without the characters ' " % ( ) , ; at its ends |
 | `<example id>` | By kind: feature `<KEY>-23`, release `<KEY>-R-3`, initiative `<KEY>-S-1`, epic `<KEY>-E-1`, goal `<KEY>-G-1`, idea `<KEY>-I-1`, requirement `<KEY>-23-1`, product `<KEY>` |
 | `<records>` | One entry `<id> (<name>)` per record, joined by a comma and a space; `none` when there is no record |
 | `<singular>`, `<kind>` | The singular of the entity, or the name of the record kind. For the entity me the singular is `user` |
@@ -2690,62 +2769,64 @@ statement: ... WHERE product = '<KEY>'` when the tool is `query` and one of
 the names is `product`. It is ` Pass the statement as <parameter>.` when one
 of the names is `query`, `statement`, `aql` or `sql`. Otherwise it is empty.
 
-Messages for a statement that cannot be read:
+Messages for a text that is an id or an entity alone, and for labels:
 
 | ID | Kind | Text |
 |---|---|---|
-| S01 | syntax | `the text that starts with the <quote> at position <n> is not closed.<text hint>` |
-| S02 | syntax | `unexpected character <c> at position <n>.<apostrophe hint>` |
-| S03 | syntax | `cannot read the statement at <where>: expected <what>.<apostrophe hint> Form: <read form>. Example: <example of features>` |
-| S04 | syntax | `a statement starts with SELECT or DESCRIBE.<apostrophe hint> Form: <read form>. Example: <example of features>` |
 | S05 | syntax | `<ID> is an id, not a statement. To read that record: SELECT * FROM <entity> WHERE id = '<ID>'` |
 | S06 | syntax | `<word> is an entity, not a statement. To list its records: <example of entity>. To see its fields: DESCRIBE <entity>` |
-| S07 | syntax | `query only reads. Use the execute tool for INSERT, UPDATE and DELETE.` |
-| S08 | syntax | `JOIN is not supported. Read one entity per statement and filter by its parent, for example: <example of features>` |
-| S09 | syntax | `HAVING is not supported. Use WHERE, GROUP BY, ORDER BY and LIMIT. Example: SELECT status, COUNT(*) FROM features WHERE product = '<KEY>' GROUP BY status` |
-| S10 | syntax | `OFFSET is not supported. Use WHERE to narrow the result and LIMIT to shorten it.` |
-| S11 | syntax | `subqueries are not supported. Send one statement per call. Form: <read form>` |
-| S12 | syntax | `unknown function <NAME>. Functions: COUNT, SUM, AVG, MIN, MAX. Example: SELECT COUNT(*) FROM features WHERE product = '<KEY>'` |
-| S13 | syntax | `text goes in single quotes: write '<word>' instead of <word>` |
-| S14 | syntax | `DESCRIBE <entity> lists the fields of <entity> and takes nothing else. To read records: <example of entity>` |
 | S15 | syntax | `two select items have the label '<label>'. Give one of them another label, in the form: field AS label` |
 | S16 | syntax | `the label '<label>' is also the name of a field of <entity>. Choose another label, in the form: field AS label` |
+
+The IDs are not continuous. S01 to S04, S07 to S14 and S17 to S21 are
+messages of libaql.
 
 In S05, `<ID>` is the id of the text in capital letters: the text `demo-3`
 gets `DEMO-3`.
 
 In S15 and S16, `<label>` is the label as the statement writes it. In S15
-it is the label of the first pair of items that parse-statement refuses.
+it is the label of the first pair of items that resolve-statement refuses.
 
-In S01, `<quote>` is `apostrophe` or `double quote`. `<text hint>` is the
-apostrophe hint when that is not empty. Otherwise it is ` Text goes in
-single quotes: 'like this'.` for a text that starts with an apostrophe, and
-` Use single quotes for text: 'like this'.` for a text that starts with a
-double quote.
+Texts that resolve-statement gives to RefuseAt of libaql as its what. The
+message is then the message of libaql for a statement that cannot be read
+at that place, with this text after the word `expected`:
 
-In S03, `<what>` is one of these texts:
+| ID | Text |
+|---|---|
+| F01 | `a field of GROUP BY, a selected field or an aggregate after ORDER BY` |
+| F02 | `a field name` |
+| F03 | `a label of a select item, a field or an aggregate after ORDER BY` |
+| F04 | `a name after AS` |
+| F05 | `the id of the record in single quotes` |
+| F06 | `GROUP BY before HAVING, or an aggregate in the select list. Without groups, use WHERE` |
+| F07 | `a field of GROUP BY, a label or an aggregate in HAVING` |
+| F08 | `the field name before MATCH. For other fields use CONTAINS` |
+| F09 | `name CONTAINS 'text', because <entity> have no search. MATCH is for the name of <search entities>` |
+| F10 | `MATCH as a condition of its own, joined with AND and without NOT` |
+| F11 | `MATCH in WHERE, not in HAVING` |
+| F12 | `one MATCH for each entity. Put the words into one text, or use CONTAINS` |
+| F13 | `a text that is not empty after MATCH` |
+| F14 | `an alias for each of the two entities, in the form: FROM <entity1> a JOIN <entity2> b` |
+| F15 | `an entity with a reference to <entity1>: <reference entities>` |
+| F16 | `a statement without JOIN, because <entity1> have no reference to another entity` |
+| F17 | `a reference between <entity1> and <entity2>, in the form: <on forms>` |
 
-- `FROM and an entity`
-- `an entity (<entity list>)`
-- `a field, * or COUNT(*) after SELECT`
-- `a field, * or COUNT(*)`
-- `a field name`
-- `a field name (<field list>)`
-- `a field or * inside COUNT( )`
-- `a field inside <FUNCTION>( )`, for SUM, AVG, MIN and MAX
-- `a field after DISTINCT`
-- `a field of GROUP BY, a selected field or an aggregate after ORDER BY`
-- `a name after AS`
-- `BY after GROUP`
-- `BY after ORDER`
-- `a number after LIMIT`
-- `a value in single quotes`
-- `NULL after IS`
-- `'(' after IN`
-- `')'`
-- `AND in BETWEEN`
-- `a comparison after the field <field> (=, !=, <, >, CONTAINS, LIKE, IN, IS NULL)`
-- `the end of the statement, or WHERE, GROUP BY, ORDER BY, LIMIT in this order`
+No text F01 to F17 has a word of the statement. `<entity>`, `<entity1>`
+and `<entity2>` are names of the catalog: the entity of the operand, and
+the entities of the first and of the second side.
+
+In F09, `<search entities>` are the names of the catalog entities that
+have name search, in catalog order, joined by a comma and a space.
+
+In F15, `<reference entities>` are the names of the catalog entities that
+`<entity1>` has a reference to, and of those that have a reference to it.
+They are in catalog order, joined by a comma and a space.
+
+In F17, `<on forms>` are the references between the two entities, each in
+the form `<entity>.<field> = <other entity>.<id field>`, with the names of
+the entities as qualifiers. Several forms are joined by ` or `. When both
+sides are the same entity, the forms have the qualifiers `a` and `b`, one
+form for each direction: `a.parent = b.key or b.parent = a.key`.
 
 Messages for names, scope, products and ids:
 
@@ -2758,6 +2839,9 @@ Messages for names, scope, products and ids:
 | N05 | bad_name | `<name> has the type <type>, and the server cannot read or set custom fields of that type.<custom hint>` |
 | N06 | bad_name | `<entity> have no custom fields that can be used here. Fields of <entity>: <field list>. Example: <example of entity>` |
 | N07 | bad_name | `the custom fields of the account cannot be read with this API key (status <n>). Fields of <entity>: <field list>. Example: <example of entity>` |
+| N08 | bad_name | `unknown qualifier '<qualifier>' in <word>. Write <q1>.field for a field of <entity1> and <q2>.field for a field of <entity2>` |
+| N09 | bad_name | `<word> is a field of <entity1> and of <entity2>. Write <q1>.<word> or <q2>.<word>` |
+| N10 | bad_name | `unknown field '<word>'. Fields of <entity1>: <field list>. Fields of <entity2>: <field list>` |
 | C01 | scope | `<entity> are listed per <parents>: add <conditions> to WHERE. Example: <example of entity>` |
 | C02 | scope | `this would read <total> records. <narrowing hint>` |
 | P01 | bad_product | `unknown product '<value>'. Product keys: <keys>. To see their names: SELECT key, name FROM products` |
@@ -2781,6 +2865,12 @@ example `custom.severity`. In N05, `<name>` is the name of the custom
 field, `custom.` and its key, and `<type>` is the type name of its
 definition, for example `EquationField`. In N07, `<n>` is the status that
 Aha! gave for the list of the definitions.
+
+In N08 to N10, `<entity1>` and `<entity2>` are the entities of the first
+and of the second side of a statement with a join, and `<q1>` and `<q2>`
+are their qualifiers. In N08, `<qualifier>` is the part of the word before
+its name, without `custom`. When both sides are the same entity, N10 has
+the text of N02 for that entity.
 
 In C01, `<parents>` are the fields of the read routes of the entity other
 than `id`, joined by ` or `, and `<conditions>` are the same fields, each
@@ -2822,17 +2912,7 @@ Messages of write statements:
 
 | ID | Kind | Text |
 |---|---|---|
-| W01 | syntax | `execute only changes data. Use the query tool for SELECT and DESCRIBE.` |
-| W02 | syntax | `a statement starts with INSERT, UPDATE or DELETE.<apostrophe hint> Forms: <write forms>` |
-| W03 | syntax | `<problem><apostrophe hint> Forms: <write forms>` |
-| W04 | syntax | `<KEYWORD> needs WHERE id = '...' with the id of the one record to change.<apostrophe hint> Forms: <write forms>` |
-| W05 | syntax | `one statement changes one record: the WHERE must start with id = '...'. Further conditions are joined with AND and have the form field = 'value'. To change several records, find their ids with the query tool and send one statement per record.` |
-| W06 | syntax | `after WHERE id = '...', further conditions must have the form AND field = 'value'. For a field without a value write: AND field = ''` |
-| W07 | syntax | `one INSERT creates one record. Send one statement per record.` |
-| W08 | syntax | `<n> fields but <m> values` |
 | W09 | syntax | `the parent is given twice with different values` |
-| W10 | syntax | `a field can only be set to a value, not to an expression` |
-| W11 | syntax | `NULL cannot be written. Leave the field out.` |
 | W12 | bad_name | `unknown entity '<word>'. Entities that can be changed: <changeable list>` |
 | W13 | bad_name | `<entity> cannot be changed. Entities that can be changed: <changeable list>` |
 | W14 | bad_name | `<entity> cannot be <done>. Entities that can be <done>: <list>` |
@@ -2856,23 +2936,10 @@ Messages of write statements:
 | W32 | bad_value | `<field>: there is no option '<value>'. Options: <options>` |
 | W33 | syntax | `the field <field> is given twice. A statement sets each field once.` |
 
-In W03, `<problem>` is one of these texts:
+The IDs are not continuous. W01 to W08, W10 and W11 are messages of
+libaql.
 
-- `expected INTO after INSERT.`
-- `expected ( and the field names after the entity.`
-- `expected a field name at <where>.`
-- `expected ) after the field names at <where>.`
-- `expected VALUES at <where>.`
-- `expected ( after VALUES.`
-- `expected ) after the values at <where>.`
-- `expected SET after the entity.`
-- `expected = after the field <field>.`
-- `expected a value in single quotes at <where>.`
-- `expected FROM after DELETE.`
-- `WHERE id = needs the id in single quotes.`
-- `unexpected text at <where>. One statement, one record.`
-
-In W04, `<KEYWORD>` is `UPDATE` or `DELETE`. In W14, `<done>` is
+In W14, `<done>` is
 `created` for INSERT, `changed` for UPDATE and `deleted` for DELETE, and
 `<list>` are the entities that have that operation.
 
@@ -2964,7 +3031,7 @@ in the order of the entity statuses, joined by a comma and a space. For a
 product without any status it is `(none)`.
 
 POSTCONDITIONS:
-- every complete statement that a message shows is accepted by parse-statement, after its placeholders are replaced
+- every complete statement that a message shows is accepted by resolve-statement, after its placeholders are replaced
 - no message tells the reader to use an option of the command line
 
 ERRORS:
@@ -3022,6 +3089,7 @@ ERRORS:
 - The record of a product names the workflow of each record kind in a member whose name ends in `_workflow`. The list of workflows of the product has that workflow. This was observed on two products of one account on 2026-11-24, where features, epics and requirements named one workflow. The API documentation shows the same members.
 - The Aha! API creates a goal only when the request has a success metric with a name. An update takes the status of a goal as `workflow_status`. Both were observed on one account on 2026-11-24. A new goal takes its status inside `success_metric`, as the documentation shows; this was observed on the same day. An update with a new text in `success_metric.name` is answered without an error and does not change the text. The documentation shows no other form for it.
 - The Aha! API writes a timestamp as text in an ISO 8601 form. The runs of 2026-11-24 did not record which form: with or without a fraction of the second, with `Z` or with an offset. The server reads each of these forms, so no result depends on it. The fixture account uses the form with milliseconds and `Z`.
+- The account-wide lists that the catalog marks with name search accept the parameter `q`. For `name = text` and `name CONTAINS text` the server sends it and then evaluates the condition itself. For `name MATCH 'text'` the answer of Aha! is the result. What that search finds is decided by Aha!, and no run for this specification has recorded it. FakeAha finds the text inside the name, without regard to case.
 
 ## POSTCONDITIONS
 
@@ -3034,7 +3102,7 @@ ERRORS:
 
 ## INVARIANTS
 
-- [observable] every row of a read result satisfies the WHERE condition of its statement, for every form of condition that parse-statement accepts, OR and NOT included
+- [observable] every row of a read result satisfies the WHERE condition of its statement, for every form of condition that resolve-statement accepts, OR and NOT included; Aha! alone answers a MATCH condition
 - [observable] a read result has every matching record, unless truncated is true or the statement has a LIMIT, and then total gives the number of matching rows
 - [observable] every field and every custom field that describe-statement lists for an entity is delivered by read-statement with its value or with null when a statement names it, and every other field word gets an error with the list of the valid names
 - [observable] every read result gives its scope: the record, the parent, the product or the account-wide list that was read
@@ -3046,10 +3114,9 @@ ERRORS:
 - [observable] the tool query sends only read requests, and with read_only true the server offers no tool that accepts INSERT, UPDATE or DELETE
 - [observable] the tool list is query and execute, or query alone with read_only true; the server offers no other tool, no resource and no prompt
 - [observable] text that follows a complete statement is an error, for every statement kind
-- [observable] the error for an unknown entity or field lists the valid names, and every syntax error shows a form or a statement that parse-statement accepts
-- [observable] every example statement in a tool description, in a DESCRIBE result, in an error message and in a note is accepted by parse-statement
+- [observable] the error for an unknown entity or field lists the valid names, and every syntax error shows a form or a statement that resolve-statement accepts
+- [observable] every example statement in a tool description, in a DESCRIBE result, in an error message and in a note is accepted by resolve-statement
 - [observable] an example statement or example id in a tool description, a DESCRIBE result, an error message or a note has the ExampleKey, or the key of the product that the statement is about; the ExampleKey is the product of the setting default_product or a key that no product of the account has
-- [observable] a statement that the strict reading accepts has the same result with and without the second reading
 - [observable] in one reading of a list every page is requested once, with increasing page numbers, and the reading ends
 - [observable] one statement requests at most max_pages pages of one list and returns at most max_limit rows
 - [observable] an aggregate is computed over all matching records and never over a list that was cut
@@ -3067,10 +3134,16 @@ ERRORS:
 - [observable] a result has a custom field only when the statement names it, or when the statement has `*` and selects one record by its id field: then the row also has the custom fields that have a value in that record; in every other statement `*` stands for catalog fields only
 - [observable] a custom field is set with UPDATE only; INSERT with a custom field is an error and creates no record
 - [observable] a list that Aha! returns without the custom fields of the request is an error of the statement; no result shows a custom field as empty for that reason
+- [observable] the message for a statement that libaql cannot read is the tool result, as libaql wrote it
+- [observable] a row of a statement with a join comes from one record of each of its two entities, and the reference of the one record is the id of the other; every such pair that satisfies the WHERE condition is in the result, unless rows were cut
+- [observable] a statement with a join reads each of its two entities once, and a subquery is run once, before the statement around it reads its records
+- [observable] the values that a subquery gives are complete: default_limit and max_limit do not cut them
+- [observable] the result of a statement with HAVING has a group only when the HAVING condition is true for it
 - [implementation] the certificate for the host of Aha! is checked against the trust store on every connection, also inside the tunnel of a proxy, and no setting turns the check off
 - [implementation] in http mode the server keeps no credential and no data of Aha! after a request is answered
 - [implementation] the code of the server reads the variables AHA_SUBDOMAIN, AHA_API_KEY, AHA_DEFAULT_PRODUCT and AHA_READ_ONLY and no other; the standard library of the language reads HTTPS_PROXY, https_proxy, NO_PROXY and no_proxy for the way to Aha!, and SSL_CERT_FILE and SSL_CERT_DIR for the trust store
-- [implementation] the server has no direct dependency other than the MCP framework that the deployment template selects
+- [implementation] the server has no direct dependency other than the MCP framework that the deployment template selects and libaql
+- [implementation] the server has no tokenizer and no parser of its own: libaql reads every statement, and the server has no copy of a message of libaql
 - [implementation] the entity-catalog is the single source for name resolution, DESCRIBE, the parameter fields, record conversion, value checks, request bodies and the lists in messages; the server has no second list of entities or fields, and it has no built-in list of custom fields: these come from the definitions of the account
 - [implementation] no list is read with one request per record
 - [implementation] a connection to Aha!, direct or through the tunnel of a proxy, stays open and is used for later requests; the server does not open one connection per request
@@ -4284,81 +4357,94 @@ WHEN:
 THEN:
   the tool result is `{"id":"DEMO-2","message":"Feature DEMO-2 deleted"}`
 
-### EXAMPLE: doubled_apostrophe_in_text (of: tokenize)
+### EXAMPLE: doubled_apostrophe_in_text (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT id FROM features WHERE product = 'DEMO' AND name = 'Rider''s handbook'`
-  and tokenize reads the doubled apostrophe as one apostrophe
+  and libaql reads the doubled apostrophe as one apostrophe
 THEN:
   the tool result is
   `{"entity":"features","scope":"product DEMO","count":1,"records":[{"id":"DEMO-5"}]}`
 
-### EXAMPLE: date_without_quotes (of: tokenize)
+### EXAMPLE: date_without_quotes (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT id FROM releases WHERE product = 'DEMO' AND release_date > 2026-06-01`
-  and tokenize reads the date as a text
+  and libaql reads the date as a text
 THEN:
   the tool result is
   `{"entity":"releases","scope":"product DEMO","count":2,"records":[{"id":"DEMO-R-3"},{"id":"DEMO-R-4"}]}`
 
-### EXAMPLE: text_that_is_not_closed (of: tokenize)
+### EXAMPLE: errors_of_libaql_are_the_tool_result (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT id FROM features WHERE name = 'Offline maps`
-  and tokenize reaches the end of the input inside the text
+  and libaql cannot read it
 THEN:
   the tool result is an error with the message
   `the text that starts with the apostrophe at position 38 is not closed. Text goes in single quotes: 'like this'.`
   FakeAha recorded no call
-
-### EXAMPLE: unexpected_character (of: tokenize)
-GIVEN:
-  the fixture account
 WHEN:
-  the tool query is called with query = `SELECT id FROM features WHERE name ~ 'x'`
-  and tokenize reaches the character ~
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' LIMIT 5 please`
 THEN:
   the tool result is an error with the message
-  `unexpected character ~ at position 36.`
+  `cannot read the statement at position 56 (please): expected the end of the statement, or JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT in this order. Form: SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query = `DESCRIBE features WHERE product = 'DEMO'`
+THEN:
+  the tool result is an error with the message
+  `DESCRIBE features lists the fields of features and takes nothing else. To read records: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+WHEN:
+  the tool query is called with query =
+  `SELECT f.name FROM features f LEFT JOIN releases r ON f.release = r.id`
+THEN:
+  the tool result is an error with the message
+  `LEFT JOIN is not supported. JOIN returns the records that have a partner in the other entity. Form: SELECT fields FROM entity a JOIN entity b ON a.field = b.field`
+WHEN:
+  the tool execute is called with statement = `UPDATE features SET name = 'X'`
+THEN:
+  the tool result is an error with the message
+  `UPDATE needs WHERE id = '...' with the id of the one record to change. Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'`
   FakeAha recorded no call
 
-### EXAMPLE: apostrophe_inside_a_word_is_read_as_text (of: parse-statement)
+### EXAMPLE: apostrophe_inside_a_word_is_read_as_text (of: resolve-statement)
 GIVEN:
   the fixture account, in which the release DEMO-R-4 has the name
   Rider's cup release
 WHEN:
   the tool query is called with query =
   `SELECT id FROM releases WHERE product = 'DEMO' AND name = 'Rider's cup release'`
-  and parse-statement reads it a second time after the strict reading failed
+  and libaql reads it a second time after its strict reading failed
 THEN:
   the tool result is
   `{"entity":"releases","scope":"product DEMO","count":1,"records":[{"id":"DEMO-R-4"}]}`
 
-### EXAMPLE: strict_reading_is_kept (of: parse-statement)
+### EXAMPLE: strict_reading_is_kept (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT id FROM features WHERE release='DEMO-R-3'AND status='Shipped'`
-  which parse-statement can read strictly, although an apostrophe stands
+  which libaql can read strictly, although an apostrophe stands
   between a digit and a letter
 THEN:
   the tool result is
   `{"entity":"features","scope":"release DEMO-R-3","count":1,"records":[{"id":"DEMO-5"}]}`
 
-### EXAMPLE: statements_without_select (of: parse-statement)
+### EXAMPLE: statements_without_select (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query = `FROM releases WHERE product = 'DEMO'`
-  and parse-statement reads it as `SELECT * FROM releases WHERE product = 'DEMO'`
+  and libaql reads it as `SELECT * FROM releases WHERE product = 'DEMO'`
 THEN:
   the tool result is
   `{"entity":"releases","scope":"product DEMO","count":4,"records":[{"id":"DEMO-R-1","name":"What's next","release_date":null,"parking_lot":true},{"id":"DEMO-R-2","name":"Spring release","release_date":"2026-03-31","parking_lot":false},{"id":"DEMO-R-3","name":"Summer release","release_date":"2026-06-30","parking_lot":false},{"id":"DEMO-R-4","name":"Rider's cup release","release_date":"2026-12-15","parking_lot":false}],"note":"* shows id, name, release_date, parking_lot. Other fields of releases: start_date, status, released, product, progress, description, created_at, url."}`
@@ -4368,34 +4454,11 @@ THEN:
   the tool result is
   `{"entity":"features","scope":"product DEMO","count":1,"records":[{"COUNT(*)":6}]}`
 
-### EXAMPLE: text_after_the_statement (of: parse-statement)
+### EXAMPLE: id_or_entity_alone (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
-  the tool query is called with query =
-  `SELECT id FROM features WHERE product = 'DEMO' LIMIT 5 please`
-  and parse-statement finds a token after the statement
-THEN:
-  the tool result is an error whose message starts with
-  `cannot read the statement at position 56 (please): expected the end of the statement, or WHERE, GROUP BY, ORDER BY, LIMIT in this order.`
-  FakeAha recorded no call
-
-### EXAMPLE: join_is_refused (of: parse-statement)
-GIVEN:
-  the fixture account
-WHEN:
-  the tool query is called with query =
-  `SELECT f.name FROM features f JOIN releases r ON f.release = r.id`
-  and parse-statement reads it
-THEN:
-  the tool result is an error with the message
-  `JOIN is not supported. Read one entity per statement and filter by its parent, for example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
-
-### EXAMPLE: id_or_entity_alone (of: parse-statement)
-GIVEN:
-  the fixture account
-WHEN:
-  the tool query is called with query = `DEMO-3` and parse-statement reads it
+  the tool query is called with query = `DEMO-3` and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `DEMO-3 is an id, not a statement. To read that record: SELECT * FROM features WHERE id = 'DEMO-3'`
@@ -4404,34 +4467,20 @@ WHEN:
 THEN:
   the tool result is an error with the message
   `features is an entity, not a statement. To list its records: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'. To see its fields: DESCRIBE features`
-
-### EXAMPLE: describe_takes_nothing_else (of: parse-statement)
-GIVEN:
-  the fixture account
 WHEN:
-  the tool query is called with query = `DESCRIBE features WHERE product = 'DEMO'`
-  and parse-statement reads it
+  the tool query is called with a query of 43 characters that has the form of the id of a feature: the letter A 41 times, then `-1`
 THEN:
-  the tool result is an error with the message
-  `DESCRIBE features lists the fields of features and takes nothing else. To read records: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  the tool result is the error of libaql for a text that is no statement, and its message starts with
+  `a statement starts with SELECT or DESCRIBE.`
+  the message does not have the letter A 41 times in a row
 
-### EXAMPLE: apostrophe_hint_in_an_error (of: parse-statement)
-GIVEN:
-  the fixture account
-WHEN:
-  the tool query is called with query = `SELECT id FROM features WHERE name = 'it's`
-  and parse-statement can read it neither strictly nor a second time
-THEN:
-  the tool result is an error whose message contains
-  `The text contains an apostrophe (it's). Inside text, write an apostrophe twice: it''s`
-
-### EXAMPLE: write_without_an_id_is_refused (of: parse-statement)
+### EXAMPLE: write_without_an_id_is_refused (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `UPDATE features SET name = 'X' WHERE status = 'Shipped'`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `one statement changes one record: the WHERE must start with id = '...'. Further conditions are joined with AND and have the form field = 'value'. To change several records, find their ids with the query tool and send one statement per record.`
@@ -4443,67 +4492,50 @@ THEN:
   the tool result is the same error
   FakeAha recorded no call
 
-### EXAMPLE: write_without_where_is_refused (of: parse-statement)
-GIVEN:
-  the fixture account
-WHEN:
-  the tool execute is called with statement = `UPDATE features SET name = 'X'`
-  and parse-statement reads it
-THEN:
-  the tool result is an error with the message
-  `UPDATE needs WHERE id = '...' with the id of the one record to change. Forms: INSERT INTO entity (parent, field, ...) VALUES ('parent id', 'value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'`
-  FakeAha recorded no call
-WHEN:
-  the tool execute is called with statement = `DELETE FROM features`
-THEN:
-  the tool result is an error whose message starts with
-  `DELETE needs WHERE id = '...' with the id of the one record to change.`
-  FakeAha recorded no call
-
-### EXAMPLE: insert_with_two_rows_is_refused (of: parse-statement)
+### EXAMPLE: insert_with_two_rows_is_refused (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `INSERT INTO features (parent, name) VALUES ('DEMO-R-3', 'A'), ('DEMO-R-3', 'B')`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `one INSERT creates one record. Send one statement per record.`
   no write request
 
-### EXAMPLE: insert_with_an_unknown_column_is_refused (of: parse-statement)
+### EXAMPLE: insert_with_an_unknown_column_is_refused (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `INSERT INTO features (parent, name, bogus) VALUES ('DEMO-R-3', 'A', 'x')`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `unknown field 'bogus' on features. Fields of features that can be set: name, status, release, initiative, assigned_to, start_date, due_date, tags, description, and parent in INSERT. Custom fields, with UPDATE only: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers`
   no write request
 
-### EXAMPLE: update_of_a_field_that_is_set_in_insert_only (of: parse-statement)
+### EXAMPLE: update_of_a_field_that_is_set_in_insert_only (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `UPDATE goals SET success_metric = 'Weekly viewers' WHERE id = 'DEMO-G-1'`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `the field success_metric of goals can be set in INSERT only. Fields of goals that can be set: name, success_metric (INSERT only), status, progress, description, and parent in INSERT`
   FakeAha recorded no ApiGet call on /goals/DEMO-G-1
   no write request
 
-### EXAMPLE: assignment_of_a_word_or_an_expression (of: parse-statement)
+### EXAMPLE: assignment_of_a_word_or_an_expression (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `UPDATE features SET name = name WHERE id = 'DEMO-1'`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `text goes in single quotes: write 'name' instead of name`
@@ -4513,62 +4545,62 @@ WHEN:
   `UPDATE features SET name = name + ' (old)' WHERE id = 'DEMO-1'`
 THEN:
   the tool result is an error with the message
-  `unexpected character + at position 33.`
+  `unexpected character + at position 33. Remove it, or put the text in single quotes: 'like this'.`
   FakeAha recorded no call
 
-### EXAMPLE: null_cannot_be_written (of: parse-statement)
+### EXAMPLE: null_cannot_be_written (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `UPDATE features SET due_date = NULL WHERE id = 'DEMO-1'`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `NULL cannot be written. Leave the field out.`
   FakeAha recorded no call
 
-### EXAMPLE: write_to_a_read_only_entity (of: parse-statement)
+### EXAMPLE: write_to_a_read_only_entity (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `UPDATE users SET name = 'X' WHERE id = '7000000000000000901'`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `users cannot be changed. Entities that can be changed: releases, features, epics, requirements, initiatives, goals, ideas, comments`
   FakeAha recorded no call
 
-### EXAMPLE: products_cannot_be_changed (of: parse-statement)
+### EXAMPLE: products_cannot_be_changed (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `INSERT INTO products (name, key) VALUES ('New product', 'NEW')`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `products cannot be changed. Entities that can be changed: releases, features, epics, requirements, initiatives, goals, ideas, comments`
   FakeAha recorded no call
 
-### EXAMPLE: label_of_a_custom_field (of: parse-statement)
+### EXAMPLE: label_of_a_custom_field (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT f.custom.priority, f.custom.customer AS customer FROM features f WHERE id = 'DEMO-1'`
-  and parse-statement reads the two custom field words
+  and resolve-statement reads the two custom field words
 THEN:
   the tool result is
   `{"entity":"features","scope":"feature DEMO-1","count":1,"records":[{"custom.priority":"High","customer":"Acme"}]}`
 
-### EXAMPLE: labels_of_select_items (of: parse-statement)
+### EXAMPLE: labels_of_select_items (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query = `SELECT COUNT(1) FROM features WHERE product = 'DEMO'`
-  and parse-statement reads `COUNT(1)` as `COUNT(*)`
+  and libaql reads `COUNT(1)` as `COUNT(*)`
 THEN:
   the tool result is
   `{"entity":"features","scope":"product DEMO","count":1,"records":[{"COUNT(*)":6}]}`
@@ -4579,13 +4611,13 @@ THEN:
   the tool result is
   `{"entity":"features","scope":"release DEMO-R-2","count":2,"records":[{"feature id":"DEMO-1"},{"feature id":"DEMO-2"}]}`
 
-### EXAMPLE: keys_and_arguments_that_are_refused (of: parse-statement)
+### EXAMPLE: keys_and_arguments_that_are_refused (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT status, COUNT(*) FROM features WHERE product = 'DEMO' GROUP BY status ORDER BY name`
-  and parse-statement checks the key of ORDER BY
+  and resolve-statement checks the key of ORDER BY
 THEN:
   the tool result is an error whose message starts with
   `cannot read the statement at position 87 (name): expected a field of GROUP BY, a selected field or an aggregate after ORDER BY.`
@@ -4602,13 +4634,13 @@ THEN:
   the tool result is an error whose message starts with
   `cannot read the statement at position 12 (*) FROM features WHERE p): expected a field inside SUM( ).`
 
-### EXAMPLE: a_row_has_each_label_once (of: parse-statement)
+### EXAMPLE: a_row_has_each_label_once (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT id, id, f.name, name FROM features f WHERE release = 'DEMO-R-2'`
-  and parse-statement leaves out the items that repeat an earlier item
+  and resolve-statement leaves out the items that repeat an earlier item
 THEN:
   the tool result is
   `{"entity":"features","scope":"release DEMO-R-2","count":2,"records":[{"id":"DEMO-1","name":"CSV export"},{"id":"DEMO-2","name":"Offline maps"}]}`
@@ -4650,13 +4682,13 @@ THEN:
   the tool result is an error with the message
   `the label 'id' is also the name of a field of features. Choose another label, in the form: field AS label`
 
-### EXAMPLE: a_field_that_is_given_twice (of: parse-statement)
+### EXAMPLE: a_field_that_is_given_twice (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `UPDATE features SET status = 'Shipped', status = 'In design' WHERE id = 'DEMO-2'`
-  and parse-statement finds the second assignment of the field
+  and resolve-statement finds the second assignment of the field
 THEN:
   the tool result is an error with the message
   `the field status is given twice. A statement sets each field once.`
@@ -4682,13 +4714,13 @@ THEN:
   `the field custom.customer is given twice. A statement sets each field once.`
   FakeAha recorded no ApiUpdate call
 
-### EXAMPLE: values_that_do_not_fit_the_type (of: parse-statement)
+### EXAMPLE: values_that_do_not_fit_the_type (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool query is called with query =
   `SELECT id FROM features WHERE product = 'DEMO' AND created_at > '01.02.2026'`
-  and parse-statement checks the value against the type of the field
+  and resolve-statement checks the value against the type of the field
 THEN:
   the tool result is an error with the message
   `created_at is a timestamp: write the value as 'YYYY-MM-DD' or 'YYYY-MM-DDThh:mm:ssZ'. Got '01.02.2026'.`
@@ -4712,13 +4744,13 @@ THEN:
   the tool result is an error with the message
   `released is true or false: compare it with = or !=, for example released = TRUE`
 
-### EXAMPLE: insert_with_a_custom_field_is_refused (of: parse-statement)
+### EXAMPLE: insert_with_a_custom_field_is_refused (of: resolve-statement)
 GIVEN:
   the fixture account
 WHEN:
   the tool execute is called with statement =
   `INSERT INTO features (parent, name, custom.priority) VALUES ('DEMO-R-3', 'A', 'High')`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `custom fields cannot be set in INSERT. Leave out custom.priority, create the record, and then send: UPDATE features SET custom.priority = '...' WHERE id = '...'`
@@ -4730,13 +4762,13 @@ THEN:
   the tool result is an error with the same message
   no write request
 
-### EXAMPLE: custom_field_that_cannot_be_set (of: parse-statement)
+### EXAMPLE: custom_field_that_cannot_be_set (of: resolve-statement)
 GIVEN:
   the fixture account, in which value_score is a scorecard
 WHEN:
   the tool execute is called with statement =
   `UPDATE features SET custom.value_score = 40 WHERE id = 'DEMO-1'`
-  and parse-statement reads it
+  and resolve-statement reads it
 THEN:
   the tool result is an error with the message
   `the field custom.value_score of features cannot be set. Fields of features that can be set: name, status, release, initiative, assigned_to, start_date, due_date, tags, description, and parent in INSERT. Custom fields, with UPDATE only: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers`
@@ -6040,12 +6072,13 @@ GIVEN:
   the fixture account
   the ExampleKey PROD
 WHEN:
-  parse-statement gets each of these statements of
+  resolve-statement gets each of these statements of
   the error-messages tables and of the catalog after the placeholders are
   replaced: the example statement of every catalog entity; the five
   example statements of the description of `query`, and the statements
-  of its lines that start with `Start with:`, `Search by word:` and
-  `In name and description:`; the three example statements of the
+  of its lines that start with `Start with:`, `Search by word:`,
+  `In name and description:`, `Search in all products:`, `Two entities:`
+  and `A list from another entity:`; the three example statements of the
   description of `execute`; the statements of the prompt text of `start`;
   `SELECT status, COUNT(*) FROM features WHERE product = 'PROD' GROUP BY status`;
   `SELECT COUNT(*) FROM features WHERE product = 'PROD'`;
@@ -6059,7 +6092,7 @@ WHEN:
   `SELECT id, custom.customer FROM features WHERE id = 'PROD-23'`;
   `UPDATE features SET custom.priority = '...' WHERE id = '...'`
 THEN:
-  parse-statement returns a statement for each of them
+  resolve-statement returns a statement for each of them
 
 ### EXAMPLE: articles_and_ids_in_messages (of: error-messages)
 GIVEN:
@@ -6189,9 +6222,303 @@ THEN:
   `warning: the product list could not be read. Examples use the key PROD`
   stderr does not contain `fixture-key`
 
+### EXAMPLE: join_reads_the_other_side_by_its_ids (of: join-records)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT f.id, r.name FROM features f JOIN releases r ON f.release = r.id WHERE f.product = 'DEMO' AND f.status = 'Under consideration'`
+  and join-records reads the features first, because only they have a route
+THEN:
+  the tool result is
+  `{"entity":"features, releases","scope":"product DEMO, release DEMO-R-2, release DEMO-R-3, release DEMO-R-1","count":3,"records":[{"f.id":"DEMO-2","r.name":"Spring release"},{"f.id":"DEMO-4","r.name":"Summer release"},{"f.id":"DEMO-6","r.name":"What's next"}]}`
+  FakeAha recorded one ApiList call on the feature list of DEMO, and then
+  three ApiGet calls: on /releases/DEMO-R-2, /releases/DEMO-R-3 and
+  /releases/DEMO-R-1, in this order
+  FakeAha recorded no ApiList call on a release list
+
+### EXAMPLE: join_reads_the_other_side_by_its_references (of: join-records)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT r.id, f.name FROM releases r JOIN features f ON f.release = r.id WHERE r.product = 'DEMO' AND r.parking_lot = false`
+  and join-records reads the releases first
+THEN:
+  the tool result is
+  `{"entity":"releases, features","scope":"product DEMO, release DEMO-R-2, release DEMO-R-3, release DEMO-R-4","count":5,"records":[{"r.id":"DEMO-R-2","f.name":"CSV export"},{"r.id":"DEMO-R-2","f.name":"Offline maps"},{"r.id":"DEMO-R-3","f.name":"Live dashboard"},{"r.id":"DEMO-R-3","f.name":"Live video feed"},{"r.id":"DEMO-R-3","f.name":"Rider's handbook"}]}`
+  FakeAha recorded one ApiList call on the release list of DEMO, and then
+  three ApiList calls: on /releases/DEMO-R-2/features,
+  /releases/DEMO-R-3/features and /releases/DEMO-R-4/features
+  FakeAha recorded no call on the account-wide list /features
+
+### EXAMPLE: join_with_groups (of: join-records)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT r.name, COUNT(*) AS n FROM features f JOIN releases r ON f.release = r.id WHERE f.product = 'DEMO' GROUP BY r.name ORDER BY n DESC`
+THEN:
+  the tool result is
+  `{"entity":"features, releases","scope":"product DEMO, release DEMO-R-2, release DEMO-R-3, release DEMO-R-1","count":3,"records":[{"r.name":"Summer release","n":3},{"r.name":"Spring release","n":2},{"r.name":"What's next","n":1}]}`
+
+### EXAMPLE: join_with_star (of: read-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT * FROM features f JOIN releases r ON f.release = r.id WHERE f.id = 'DEMO-3'`
+THEN:
+  the tool result has the members entity, scope, count, records and note, in this order
+  `entity` is `features, releases`, and `scope` is `feature DEMO-3, release DEMO-R-3`
+  `records` is
+  `[{"f.id":"DEMO-3","f.name":"Live dashboard","f.status":"In development","f.release":"DEMO-R-3","r.id":"DEMO-R-3","r.name":"Summer release","r.release_date":"2026-06-30","r.parking_lot":false}]`
+  `note` has the note H01 for features and then the note H01 for releases. It starts with
+  `* shows id, name, status, release. Other fields of features:`
+  the record has no custom field
+
+### EXAMPLE: join_side_with_too_many_values (of: join-records)
+GIVEN:
+  the fixture account and, in addition, a product BULK with the releases
+  BULK-R-1 to BULK-R-21 and the features BULK-1 to BULK-21. The feature
+  BULK-n is in the release BULK-R-n
+WHEN:
+  the tool query is called with query =
+  `SELECT f.id, r.name FROM features f JOIN releases r ON f.release = r.id WHERE f.product = 'BULK'`
+  and the features give 21 releases, which is more than MaxInValues
+THEN:
+  the tool result is an error with the message
+  `releases are listed per product: add product = '...' to WHERE. Example: SELECT id, name, release_date FROM releases WHERE product = 'PROD'`
+  FakeAha recorded no ApiGet call on a release
+WHEN:
+  the tool query is called with query =
+  `SELECT COUNT(*) FROM features f JOIN releases r ON f.release = r.id WHERE f.product = 'BULK' AND r.product = 'BULK'`
+  and each side has a route of its own
+THEN:
+  the tool result is
+  `{"entity":"features, releases","scope":"product BULK, product BULK","count":1,"records":[{"COUNT(*)":21}]}`
+WHEN:
+  the tool query is called with query =
+  `SELECT f.name, r.name FROM features f JOIN releases r ON f.release = r.id WHERE f.product = 'NOPE'`
+THEN:
+  the tool result is an error with the message
+  `unknown product 'NOPE'. Product keys: BULK, DEMO, OTHER. To see their names: SELECT key, name FROM products`
+
+### EXAMPLE: join_needs_a_reference_and_clear_names (of: resolve-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT f.name FROM features f JOIN releases r ON f.name = r.name`
+  and the two fields of ON are no reference between the two entities
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 50 (f.name = r.name): expected a reference between features and releases, in the form: features.release = releases.id.`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query =
+  `SELECT f.name FROM features f JOIN goals g ON f.id = g.id`
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 36 (goals g ON f.id = g.id): expected an entity with a reference to features: products, releases, epics, requirements, initiatives, ideas.`
+WHEN:
+  the tool query is called with query =
+  `SELECT key FROM products JOIN products ON parent = key`
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 31 (products ON parent = key): expected an alias for each of the two entities, in the form: FROM products a JOIN products b.`
+WHEN:
+  the tool query is called with query =
+  `SELECT x.name FROM features f JOIN releases r ON f.release = r.id`
+THEN:
+  the tool result is an error with the message
+  `unknown qualifier 'x' in x.name. Write f.field for a field of features and r.field for a field of releases`
+WHEN:
+  the tool query is called with query =
+  `SELECT name FROM features f JOIN releases r ON f.release = r.id`
+THEN:
+  the tool result is an error with the message
+  `name is a field of features and of releases. Write f.name or r.name`
+
+### EXAMPLE: having_keeps_groups (of: build-rows)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT release, COUNT(*) AS n FROM features WHERE product = 'DEMO' GROUP BY release HAVING COUNT(*) > 1`
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":2,"records":[{"release":"DEMO-R-2","n":2},{"release":"DEMO-R-3","n":3}]}`
+WHEN:
+  the tool query is called with query =
+  `SELECT release, COUNT(*) AS n FROM features WHERE product = 'DEMO' GROUP BY release HAVING n > 2`
+  and the label n stands for its select item
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":1,"records":[{"release":"DEMO-R-3","n":3}]}`
+WHEN:
+  the tool query is called with query =
+  `SELECT COUNT(*) FROM features WHERE product = 'DEMO' HAVING COUNT(*) > 10`
+  and all six features are one group
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":0,"records":[]}`
+
+### EXAMPLE: having_needs_groups (of: resolve-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' HAVING status = 'Shipped'`
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 55 (status = 'Shipped'): expected GROUP BY before HAVING, or an aggregate in the select list. Without groups, use WHERE.`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query =
+  `SELECT status, COUNT(*) FROM features WHERE product = 'DEMO' GROUP BY status HAVING name = 'x'`
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 85 (name = 'x'): expected a field of GROUP BY, a label or an aggregate in HAVING.`
+
+### EXAMPLE: subquery_gives_the_values_of_a_list (of: read-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT id, name FROM features WHERE release IN (SELECT id FROM releases WHERE product = 'DEMO' AND parking_lot = false)`
+  and read-statement runs the subquery first
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"release DEMO-R-2, release DEMO-R-3, release DEMO-R-4","count":5,"records":[{"id":"DEMO-1","name":"CSV export"},{"id":"DEMO-2","name":"Offline maps"},{"id":"DEMO-3","name":"Live dashboard"},{"id":"DEMO-4","name":"Live video feed"},{"id":"DEMO-5","name":"Rider's handbook"}]}`
+  FakeAha recorded the ApiList call on the release list of DEMO before the
+  three ApiList calls on the feature lists of the releases
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' AND release NOT IN (SELECT id FROM releases WHERE product = 'DEMO' AND parking_lot = false)`
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":1,"records":[{"id":"DEMO-6"}]}`
+
+### EXAMPLE: error_of_a_subquery (of: read-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE release IN (SELECT id FROM releases)`
+  and the subquery has no product
+THEN:
+  the tool result is an error with the message
+  `in the subquery: releases are listed per product: add product = '...' to WHERE. Example: SELECT id, name, release_date FROM releases WHERE product = 'PROD'`
+  FakeAha recorded no call on a feature list
+
+### EXAMPLE: match_is_answered_by_aha (of: plan-fetch)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT id, name FROM features WHERE name MATCH 'live'`
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"all products","count":2,"records":[{"id":"DEMO-3","name":"Live dashboard"},{"id":"DEMO-4","name":"Live video feed"}]}`
+  FakeAha recorded exactly one call: ApiList on /features with the parameter q = `live`
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE name MATCH 'live' AND status = 'In development'`
+  and the server evaluates the second condition on the records of the search
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"all products","count":1,"records":[{"id":"DEMO-3"}]}`
+
+### EXAMPLE: match_has_its_place (of: resolve-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM releases WHERE product = 'DEMO' AND name MATCH 'spring'`
+  and releases have no name search
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 52 (name MATCH 'spring'): expected name CONTAINS 'text', because releases have no search. MATCH is for the name of features, epics, initiatives, goals, ideas.`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE name MATCH 'live' OR status = 'Shipped'`
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 31 (name MATCH 'live' OR sta): expected MATCH as a condition of its own, joined with AND and without NOT.`
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE description MATCH 'x'`
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 31 (description MATCH 'x'): expected the field name before MATCH. For other fields use CONTAINS.`
+
+### EXAMPLE: rules_of_the_server_have_the_wording_of_libaql (of: resolve-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE features SET name = 'X' WHERE id = TRUE`
+  and resolve-statement refuses the value of the id
+THEN:
+  the tool result is an error with the message
+  `expected the id of the record in single quotes at position 38 (id = TRUE). Forms: INSERT INTO entity (field, ...) VALUES ('value', ...) | UPDATE entity SET field = 'value', ... WHERE id = 'id' | DELETE FROM entity WHERE id = 'id'`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query =
+  `SELECT name AS '' FROM features WHERE release = 'DEMO-R-2'`
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 8 (name AS '' FROM features): expected a name after AS.`
+
+### EXAMPLE: example_key_for_an_error_of_libaql (of: resolve-statement)
+GIVEN:
+  the fixture account
+  the environment has AHA_SUBDOMAIN = `example` and AHA_API_KEY = `fixture-key`
+WHEN:
+  manual-mode runs for the command line
+  `mcp-server-aha-aql query query="SELECT id FROM features WHERE name ~ 'x'"`
+THEN:
+  stderr contains the line
+  `error: unexpected character ~ at position 36. Remove it, or put the text in single quotes: 'like this'.`
+  exit_code = 1
+  FakeAha recorded no call, because the message shows no example
+WHEN:
+  manual-mode runs for the command line
+  `mcp-server-aha-aql query query="SELECT id FROM features LIMIT 5 please"`
+THEN:
+  stderr contains a line that starts with
+  `error: cannot read the statement at position 33 (please): expected the end of the statement`
+  and that ends with
+  `Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  exit_code = 1
+  FakeAha recorded exactly one call: ApiList on /products
+
 ## DEPENDENCIES
 
-The only direct dependency is the MCP framework that the deployment
+- name: libaql
+  kind: pcd-artifact
+  spec: https://github.com/mge1512/aql, file specification/libaql.spec.md
+  version: 0.8.0
+  spec-sha256: 5b571ff4c9f706301edc911e62c936badb3abde9c910bb1babf4abb79a93d638
+  do-not-fabricate: true
+  provenance: >
+    Build-time dependency on a PCD-built library. The library is
+    translated from its own specification, in its own repository. Its
+    source is not part of the repository of this server. The build takes
+    the release of the library for the target language at this version,
+    as the hints say. The TRANSLATION_REPORT of this server records
+    `Dependency-libaql-Version:` and `Dependency-libaql-Spec-SHA256:`. A
+    translation stops when the library that it finds has another version,
+    or when that library names another hash for its specification.
+  notes: >
+    Public interface: Aql (see INTERFACES). The server uses the methods
+    ParseStatement, RefuseAt and RefuseWithoutId, and the types of their
+    inputs and results. The hints give the import path, the release tag
+    and the way in which the source comes into the build.
+
+The only other direct dependency is the MCP framework that the deployment
 template selects. HTTPS, TLS and JSON come from the standard library of
 the language. convert-record describes the conversion of HTML to text
 completely, so that it needs no library.
@@ -6352,7 +6679,7 @@ Status: pending
 Scaffold: true
 
 Included BEHAVIORs:
-  query, execute, tool-registration, manual-mode, load-configuration, request-account, read-statement, describe-statement, insert-statement, update-statement, delete-statement, tokenize, parse-statement, entity-catalog, custom-fields, resolve-names, resolve-product, plan-fetch, convert-record, evaluate-condition, build-rows, check-write-values, write-request, aha-request, error-messages, choose-example-key
+  query, execute, tool-registration, manual-mode, load-configuration, request-account, read-statement, describe-statement, insert-statement, update-statement, delete-statement, resolve-statement, entity-catalog, custom-fields, resolve-names, resolve-product, plan-fetch, join-records, convert-record, evaluate-condition, build-rows, check-write-values, write-request, aha-request, error-messages, choose-example-key
 
 Acceptance criteria:
   test -x ./mcp-server-aha-aql
@@ -6365,7 +6692,7 @@ Included BEHAVIORs:
   load-configuration, aha-request, entity-catalog, error-messages, choose-example-key, resolve-product, custom-fields
 
 Deferred BEHAVIORs:
-  tokenize, resolve-names, parse-statement, plan-fetch, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
+  resolve-names, resolve-statement, plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
 
 Acceptance criteria:
   make test
@@ -6381,10 +6708,10 @@ Acceptance criteria:
 Status: pending
 
 Included BEHAVIORs:
-  tokenize, resolve-names, parse-statement
+  resolve-names, resolve-statement
 
 Deferred BEHAVIORs:
-  plan-fetch, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
+  plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
 
 Acceptance criteria:
   make test
@@ -6393,7 +6720,7 @@ Acceptance criteria:
 Status: pending
 
 Included BEHAVIORs:
-  plan-fetch, convert-record, evaluate-condition, build-rows, read-statement, describe-statement
+  plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement
 
 Deferred BEHAVIORs:
   check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
