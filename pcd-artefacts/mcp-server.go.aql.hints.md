@@ -4,7 +4,7 @@ Template:  mcp-server
 Language:  Go
 Library:   github.com/mge1512/aql/go/aql
 Version:   v0.8.0
-Release:   1
+Release:   2
 
 `Version` is the version of the library. `Release` counts the changes of
 this file since `Version` was last set; a new library version removes the
@@ -61,7 +61,7 @@ the hints for mcp-go).
 DEPENDENCIES of the specification pins the Version of libaql and the hash
 of its specification. The vendored copy names both: its file `VERSION`
 has the Version, and its `Makefile` has the line `SPEC_SHA256 = ` with the
-hash. The Makefile of the server checks them before it builds:
+hash. The Makefile of the server checks them:
 
 ```makefile
 LIBAQL_DIR     = vendor/github.com/mge1512/aql/go/aql
@@ -73,9 +73,18 @@ check-libaql: vendor
 	  { echo "check-libaql: libaql $(LIBAQL_VERSION) is needed" >&2; exit 1; }
 	@grep -qx 'SPEC_SHA256 = $(LIBAQL_SHA256)' $(LIBAQL_DIR)/Makefile || \
 	  { echo "check-libaql: the specification of libaql has another hash" >&2; exit 1; }
-
-build: embed-assets vendor check-libaql
 ```
+
+- `check-libaql` is a phony target. The targets `build`, `test` and
+  `vendor-tarball` get it as one more prerequisite, after `vendor`. They
+  keep the prerequisites and the recipes that they have.
+- The compile gate of the template calls `go` and not `make`. Run
+  `make check-libaql` in the gate, after `go mod tidy` and before
+  `go build`. If it fails, stop and report it. Do not change
+  `LIBAQL_VERSION`, `LIBAQL_SHA256` or the vendored copy.
+- A package build does not call `make build` (see the hints for mcp-go).
+  It gets `vendor/` from the vendor tarball, and `make vendor-tarball`
+  makes that tarball only from a `vendor/` that passed the check.
 
 The translation report has these two lines, with the values of
 DEPENDENCIES:
