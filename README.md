@@ -16,16 +16,17 @@ and one language:
 | `query` | `SELECT`, `DESCRIBE` | Reads from Aha! |
 | `execute` | `INSERT`, `UPDATE`, `DELETE` | Changes one record |
 
-The language is AQL (Aha Query Language), a small SQL dialect:
+The language is AQL (API Query Language), a small SQL dialect:
 
 ```sql
 SELECT id, name, status FROM features WHERE release = 'DEMO-R-3'
 SELECT status, COUNT(*) FROM features WHERE product = 'DEMO' GROUP BY status
+SELECT f.name, r.name FROM features f JOIN releases r ON f.release = r.id WHERE f.product = 'DEMO'
 DESCRIBE features
 UPDATE features SET status = 'Shipped' WHERE id = 'DEMO-23'
 ```
 
-AQL knows twelve entities: products, releases, features, epics,
+The server knows twelve entities: products, releases, features, epics,
 requirements, initiatives, goals, ideas, comments, users, statuses and me.
 `DESCRIBE` lists the fields of an entity, including the custom fields of
 the account.
@@ -39,7 +40,7 @@ This project is not affiliated with the makers of Aha!.
 
 ### Build
 
-The code is in `implementation/code`. It needs Go 1.24 or later.
+The code is in `implementation/code`. It needs Go 1.25.5 or later.
 
 ```sh
 cd implementation/code
@@ -134,20 +135,26 @@ translate again.
 
 ## Where the idea for AQL comes from
 
-AQL comes from the open source project
+AQL started as the Aha Query Language of the open source project
 [aha-studio](https://github.com/grokify/aha-studio) (MIT license). Its
 MCP server offers AQL as one of its tools, next to tools for single API
 calls. Thank you to its author.
 
-This server takes the idea and the name of the language. It shares no
-code with aha-studio, and it implements a dialect that differs in four
-points:
+This server takes the idea and the short name of the language. It shares
+no code with aha-studio, and its language differs from that original in
+three points:
 
 - `id` is the reference number of a record, for example `DEMO-23`.
 - `=` on a name is equality.
-- A statement reads one entity.
 - A write statement changes one record, and it finds that record by its
   id.
+
+AQL now stands for API Query Language, and it has a library of its own:
+[libaql](https://github.com/mge1512/aql) (MIT license). libaql has the
+tokens, the grammar and the messages for a statement that cannot be read.
+Since version 0.25.0 this server reads a statement with libaql. This
+repository has what is particular to Aha!: the catalog, the names, the
+requests and the evaluation of a statement.
 
 Four environment variables have the names that aha-studio uses, and the
 binary has another name (`mcp-server-aha-aql`), so both servers can be
@@ -160,16 +167,18 @@ installed together.
 | `specification/` | The specification `aha-aql.spec.md`, the source of truth |
 | `documentation/` | The changelog of the specification and the review report of the first implementation |
 | `pcd-artefacts/` | The deployment template and the library hints for the next translation |
-| `implementation/` | The first implementation (`code/`) and the inputs it was translated from (`spec/`) |
+| `implementation/` | The code, translated from the specification (`code/`), and the inputs of an earlier translation (`spec/`) |
 
 ## Status
 
-- The specification is at version 0.20.0.
-- The code in `implementation/code` is the translation of version 0.13.0.
-  Its 187 tests pass against a test double of Aha!. The review found 30
+- The specification is at version 0.25.0.
+- The code in `implementation/code` is the translation of that version.
+  Its 18 tests with 336 cases pass against a test double of Aha!.
+- The server reads a statement with libaql 0.8.0. New in version 0.25.0
+  are `JOIN`, `IN` with a subquery, `HAVING` and `MATCH`.
+- The review of the first implementation (version 0.13.0) found 30
   points, and the versions 0.14.0 to 0.20.0 answer most of them. See
   [`documentation/REVIEW_REPORT.md`](documentation/REVIEW_REPORT.md).
-- The next step is a new translation of the current specification.
 - Use it on a test product first. Write statements change data in Aha!.
 
 ## License
