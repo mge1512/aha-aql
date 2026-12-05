@@ -1,25 +1,17 @@
-# generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
-# tests by: claude-opus-5-5 (translator run)
-# Translation workflow of mcp-server-aha-aql (mcp-server template v0.3.24)
+# generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
+# Translation workflow of mcp-server-aha-aql (translator: claude-opus-5-5)
 
-fontscale = 0.9
 down
-
-IN: box "Inputs" "aha-aql.spec.md 0.24.0" "mcp-server.template.md 0.3.24" "mcp-server.go.mcp-go.hints.md" fit
+box "aha-aql.spec.md" "v0.25.0" fit
 arrow
-P1: box "Phase 1: test suite" "independent_tests/claude-opus-5-5" "FakeAha proxy + fixture account" fit
+box "Tests first" "independent_tests/claude-opus-5-5" fit
 arrow
-G: diamond "Tests-First" "guard" fit
+box "Implementation" "main.go, *.go, go.mod" fit
 arrow
-P2: box "Phase 2: core" "main.go, tools.go, parser.go," "read.go, write.go, go.mod" fit
+box "Packaging" "Makefile, RPM, DEB, OCI, unit" fit
 arrow
-P3: box "Phase 3: packaging" "Makefile, aha-aql.spec, debian/," "Containerfile, .service, LICENSE" fit
+box "Docs" "README.md, man page" fit
 arrow
-P5: box "Phase 5: README.md, man page" fit
+box "Compile gate" "tidy, check-libaql, build, test" fit
 arrow
-P6: box "Phase 6: compile gate" "go mod tidy, go build, go vet," "go test (216 tests)" fit
-arrow
-P7: box "Phase 7: TRANSLATION_REPORT.md" fit
-
-FA: box "FakeAha" "CONNECT example.aha.io:443" "TLS with test CA" fit at 2.6 right of P6
-arrow from P6.e to FA.w "HTTPS_PROXY" above "SSL_CERT_FILE" below
+box "TRANSLATION_REPORT.md" fit

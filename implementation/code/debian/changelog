@@ -1,30 +1,6 @@
-mcp-server-aha-aql (0.24.0-1) unstable; urgency=medium
+mcp-server-aha-aql (0.25.0-1) unstable; urgency=medium
 
-  * Translation of the specification aha-aql 0.24.0
-    (spec sha256 caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e).
-  * The trust store of the platform on macOS (keychain) and Windows
-    (certificate store of the system) is documented; SSL_CERT_FILE and
-    SSL_CERT_DIR have an effect on Linux only.
-  * Tests that need the fake Aha! account are skipped on macOS and
-    Windows; the binary is mcp-server-aha-aql.exe on Windows.
+  * Translation of the specification aha-aql 0.25.0
+    (spec sha256 3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd).
 
- -- Matthias G. Eckermann <mge@mailbox.org>  Wed, 25 Nov 2026 16:30:00 +0100
-
-mcp-server-aha-aql (0.23.0-1) unstable; urgency=medium
-
-  * Translation of the specification aha-aql 0.23.0
-    (spec sha256 b5c2ed33da65d1486080b50fd0a29bd64fef4f69ec258e8971393437c2fd7268).
-  * Server instructions in initialize and server/discover, the MCP prompt
-    start, new entry-point lines in the description of query.
-  * http mode keeps no MCP session.
-  * Connections to Aha! stay open and are used again.
-  * Source format 3.0 (quilt) with the component tarball orig-vendor.
-
- -- Matthias G. Eckermann <mge@mailbox.org>  Wed, 25 Nov 2026 12:00:00 +0000
-
-mcp-server-aha-aql (0.20.1-1) unstable; urgency=medium
-
-  * Translation of the specification aha-aql 0.20.1
-    (spec sha256 b5064b9ba50274af776104231d9794d500d571b98535d7bff53fa730836f6f30).
-
- -- Matthias G. Eckermann <mge@mailbox.org>  Wed, 25 Nov 2026 08:00:00 +0000
+ -- Matthias G. Eckermann <mge@mailbox.org>  Sat, 05 Dec 2026 12:00:00 +0000

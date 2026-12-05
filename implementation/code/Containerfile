@@ -1,21 +1,18 @@
-# generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+# generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 FROM registry.suse.com/bci/golang:latest AS builder
 WORKDIR /build
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -mod=mod -trimpath -ldflags="-X main.serverVersion=0.24.0" -o mcp-server-aha-aql .
+RUN CGO_ENABLED=0 go build -ldflags="-X main.serverVersion=0.25.0" -o mcp-server-aha-aql .
 
 FROM scratch
-LABEL pcd.spec.sha256="caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e"
-LABEL org.opencontainers.image.title="mcp-server-aha-aql" \
-      org.opencontainers.image.version="0.24.0" \
-      org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/mge1512/aha-aql"
+LABEL pcd.spec.sha256="3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd"
+LABEL org.opencontainers.image.title="mcp-server-aha-aql"
+LABEL org.opencontainers.image.version="0.25.0"
+LABEL org.opencontainers.image.licenses="MIT"
 # The trust store of the image: the certificate authorities of its build.
-# The server checks the certificate of Aha!. An operator can give a trust
-# store of their own with SSL_CERT_FILE.
-COPY --from=builder /var/lib/ca-certificates/ca-bundle.pem /etc/ssl/ca-bundle.pem
+COPY --from=builder /etc/ssl/ca-bundle.pem /etc/ssl/ca-bundle.pem
 COPY --from=builder /build/mcp-server-aha-aql /usr/bin/mcp-server-aha-aql
 EXPOSE 8080
 ENTRYPOINT ["/usr/bin/mcp-server-aha-aql", "http"]

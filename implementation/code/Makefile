@@ -1,33 +1,43 @@
-# generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+# generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 
 BINARY      := mcp-server-aha-aql
-VERSION     := 0.24.0
-SPEC_SHA256 := caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
-PREFIX      ?= /usr
-BINDIR      ?= $(PREFIX)/bin
-MANDIR      ?= $(PREFIX)/share/man
-UNITDIR     ?= $(PREFIX)/lib/systemd/system
-GO          ?= go
-LDFLAGS     := -X main.serverVersion=$(VERSION)
+VERSION     := 0.25.0
+SPEC_SHA256 := 3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
+LLM_NAME    := claude-opus-5-5
 
-export CGO_ENABLED := 0
+PREFIX  ?= /usr
+BINDIR  ?= $(PREFIX)/bin
+MANDIR  ?= $(PREFIX)/share/man
+UNITDIR ?= $(PREFIX)/lib/systemd/system
+DESTDIR ?=
 
-.PHONY: all build test install clean man vendor-tarball deb-vendor-tarball
+LIBAQL_DIR     = vendor/github.com/mge1512/aql/go/aql
+LIBAQL_VERSION = 0.8.0
+LIBAQL_SHA256  = 5b571ff4c9f706301edc911e62c936badb3abde9c910bb1babf4abb79a93d638
+
+LDFLAGS := -X main.serverVersion=$(VERSION)
+
+.PHONY: all build test install clean man check-libaql vendor-tarball
 
 all: build
 
 # vendor/ is a directory, not a phony target. This rule runs when vendor/
 # is missing or older than go.mod or go.sum.
 vendor: go.mod go.sum
-	$(GO) mod vendor
+	go mod vendor
 	touch vendor
 
-build: vendor
-	$(GO) build -mod=vendor -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) .
+check-libaql: vendor
+	@test "$$(cat $(LIBAQL_DIR)/VERSION)" = "$(LIBAQL_VERSION)" || \
+	  { echo "check-libaql: libaql $(LIBAQL_VERSION) is needed" >&2; exit 1; }
+	@grep -qx 'SPEC_SHA256 = $(LIBAQL_SHA256)' $(LIBAQL_DIR)/Makefile || \
+	  { echo "check-libaql: the specification of libaql has another hash" >&2; exit 1; }
 
-test: vendor
-	$(GO) vet -mod=vendor ./...
-	$(GO) test -mod=vendor -count=1 -timeout 20m ./independent_tests/...
+build: vendor check-libaql
+	CGO_ENABLED=0 go build -mod=vendor -ldflags="$(LDFLAGS)" -o $(BINARY) .
+
+test: vendor check-libaql
+	CGO_ENABLED=0 go test -mod=vendor -count=1 -timeout 20m ./independent_tests/$(LLM_NAME)/...
 
 man: $(BINARY).1
 
@@ -39,14 +49,9 @@ install: build man
 	install -D -m 0644 $(BINARY).1 $(DESTDIR)$(MANDIR)/man1/$(BINARY).1
 	install -D -m 0644 $(BINARY).service $(DESTDIR)$(UNITDIR)/$(BINARY).service
 
-# Generate the vendor tarball for OBS/RPM builds; run once per release.
-vendor-tarball: vendor
+# Generate the vendor tarball for OBS/RPM and DEB builds; run once per release.
+vendor-tarball: vendor check-libaql
 	tar -cJf $(BINARY)-$(VERSION)-vendor.tar.xz vendor/
 
-# The Debian component tarball: a copy of the vendor tarball with the
-# Debian name. dpkg-source (format 3.0 (quilt)) unpacks it into vendor/.
-deb-vendor-tarball: vendor-tarball
-	cp $(BINARY)-$(VERSION)-vendor.tar.xz $(BINARY)_$(VERSION).orig-vendor.tar.xz
-
 clean:
-	rm -rf $(BINARY) vendor
+	rm -rf $(BINARY) vendor $(BINARY)-*-vendor.tar.xz

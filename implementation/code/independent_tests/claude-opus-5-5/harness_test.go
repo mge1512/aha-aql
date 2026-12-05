@@ -1,17 +1,17 @@
-// generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+// generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 // tests by: claude-opus-5-5
 
-// The harness starts the binary mcp-server-aha-aql as a user starts it and
-// talks to it through its documented interface only: MCP over standard
-// input and output, MCP over HTTP, and the command words query and
-// execute. It never imports the code of the server.
-package aqltests
+// Package aqltest is the black-box test suite of mcp-server-aha-aql. It
+// builds the binary from the project root, starts it as a user starts it,
+// and observes the tool results, the two output streams, the exit code and
+// the requests that arrive at FakeAha. No package of the implementation is
+// imported.
+package aqltest
 
 import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,291 +22,258 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
 
-const specSHA = "caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e"
+const binaryName = "mcp-server-aha-aql"
 
-var binPath string
+var binaryPath string
 
 // TestMain builds the binary from the project root (two directories up)
-// into a temporary directory and removes it after the run.
+// into a temporary directory and removes that directory afterwards.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "aha-aql-bin-")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "cannot create temporary directory:", err)
 		os.Exit(1)
 	}
-	binPath = filepath.Join(dir, binaryName())
-	if p := os.Getenv("AHA_AQL_TEST_BINARY"); p != "" {
-		binPath = p
-	} else {
-		cmd := exec.Command("go", "build", "-o", binPath, ".")
-		cmd.Dir = filepath.Join("..", "..")
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			fmt.Fprintf(os.Stderr, "build failed: %v\n%s", err, out)
-			os.RemoveAll(dir)
-			os.Exit(1)
-		}
+	name := binaryName
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	binaryPath = filepath.Join(dir, name)
+	build := exec.Command("go", "build", "-o", binaryPath, ".")
+	build.Dir = filepath.Join("..", "..")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	build.Stdout = os.Stderr
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "cannot build the binary:", err)
+		os.RemoveAll(dir)
+		os.Exit(1)
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
 }
 
-// ---- the sandbox of one test ----
-
-type env struct {
-	t    *testing.T
-	dir  string
-	fake *FakeAha
-}
-
-func newEnv(t *testing.T) *env {
-	t.Helper()
-	skipWithoutFakeAha(t)
-	dir := t.TempDir()
-	return &env{t: t, dir: dir, fake: NewFakeAha(t, dir)}
-}
-
-// binaryName is the name of the binary on the platform of the test. On
-// Windows it is mcp-server-aha-aql.exe.
-func binaryName() string {
-	if runtime.GOOS == "windows" {
-		return "mcp-server-aha-aql.exe"
-	}
-	return "mcp-server-aha-aql"
-}
-
-// skipWithoutFakeAha skips a test that needs FakeAha on a platform where
-// the server does not take its trust store from SSL_CERT_FILE. Only Linux
-// does; on macOS and Windows the server checks the certificate of FakeAha
-// against the trust store of the system, which does not have the
-// certificate authority of the test (spec: "Platforms of the tests").
-func skipWithoutFakeAha(t *testing.T) {
+// needFake skips a test that needs FakeAha on a platform where the server
+// does not take its trust store from SSL_CERT_FILE.
+func needFake(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
-		t.Skipf("needs FakeAha: on %s the server ignores SSL_CERT_FILE and uses the trust store of the system", runtime.GOOS)
+		t.Skipf("FakeAha needs a trust store from SSL_CERT_FILE; %s checks against the trust store of the system", runtime.GOOS)
 	}
 }
 
-// newLocalEnv is the sandbox of a test that sends no request to Aha!: the
-// command line, the configuration, the version and the start of the MCP
-// protocol. Such a test runs on every platform. FakeAha is still the proxy
-// of the environment, so that a request that should not happen is seen:
-// when the server opens a tunnel, the test fails.
-func newLocalEnv(t *testing.T) *env {
+// baseEnv is the environment of a server process: a sandboxed HOME and
+// nothing else of the environment of the test.
+func baseEnv(t *testing.T) []string {
 	t.Helper()
-	dir := t.TempDir()
-	e := &env{t: t, dir: dir, fake: NewFakeAha(t, dir)}
-	t.Cleanup(func() {
-		if n := e.fake.Tunnels(); n > 0 {
-			t.Errorf("a test that runs on every platform sent %d request(s) to Aha!; it must use newEnv", n)
-		}
-	})
-	return e
+	home := t.TempDir()
+	return []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
 }
 
-// vars gives the environment of the server process: HOME in the sandbox,
-// the proxy and the trust store of the test, and the fixture account.
-// A value "" in extra removes a variable.
-func (e *env) vars(extra map[string]string) []string {
-	m := map[string]string{
-		"HOME":          e.dir,
-		"HTTPS_PROXY":   e.fake.ProxyURL,
-		"SSL_CERT_FILE": e.fake.CAFile,
-		"AHA_SUBDOMAIN": "example",
-		"AHA_API_KEY":   "fixture-key",
-	}
-	for k, v := range extra {
-		if v == "" {
-			delete(m, k)
-		} else {
-			m[k] = v
-		}
-	}
-	var out []string
-	for k, v := range m {
-		out = append(out, k+"="+v)
-	}
-	return out
-}
-
-type syncBuf struct {
+// syncBuffer is a bytes.Buffer that several goroutines may use.
+type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
 }
 
-func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
-func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
 
-// ---- manual mode ----
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
 
+// runResult is the outcome of one run of the binary.
 type runResult struct {
-	stdout, stderr string
-	code           int
+	stdout string
+	stderr string
+	code   int
 }
 
-func (e *env) run(stdin string, extra map[string]string, args ...string) runResult {
-	e.t.Helper()
-	return runBin(e.t, e.dir, e.vars(extra), stdin, 150*time.Second, args...)
-}
-
-func runBin(t *testing.T, dir string, vars []string, stdin string, timeout time.Duration, args ...string) runResult {
+// runBinary runs the binary with the arguments, the environment and the
+// standard input, and waits for its end.
+func runBinary(t *testing.T, env []string, stdin string, args ...string) runResult {
 	t.Helper()
-	cmd := exec.Command(binPath, args...)
-	cmd.Dir = dir
-	cmd.Env = vars
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = env
+	cmd.Dir = t.TempDir()
 	cmd.Stdin = strings.NewReader(stdin)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start: %v", err)
-	}
 	done := make(chan error, 1)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cannot start the binary: %v", err)
+	}
 	go func() { done <- cmd.Wait() }()
-	var err error
 	select {
-	case err = <-done:
-	case <-time.After(timeout):
+	case <-done:
+	case <-time.After(150 * time.Second):
 		_ = cmd.Process.Kill()
 		<-done
-		t.Fatalf("command did not end: %v", args)
+		t.Fatalf("the binary did not end: %v", args)
 	}
-	code := 0
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		code = ee.ExitCode()
-	} else if err != nil {
-		t.Fatalf("wait: %v", err)
-	}
-	return runResult{stdout: out.String(), stderr: errb.String(), code: code}
+	return runResult{stdout: out.String(), stderr: errb.String(), code: cmd.ProcessState.ExitCode()}
 }
 
-// ---- MCP over stdio ----
+// hasLine reports whether text has the line exactly.
+func hasLine(text, line string) bool {
+	for _, l := range strings.Split(text, "\n") {
+		if strings.TrimRight(l, "\r") == line {
+			return true
+		}
+	}
+	return false
+}
+
+func expectLine(t *testing.T, what, text, line string) {
+	t.Helper()
+	if !hasLine(text, line) {
+		t.Errorf("%s has no line %q; it is:\n%s", what, line, text)
+	}
+}
+
+// ---------------------------------------------------------------------
+// MCP over standard input and output
 
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-type rpcMsg struct {
+type rpcMessage struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Result json.RawMessage `json:"result"`
 	Error  *rpcError       `json:"error"`
 }
 
-type stdioSrv struct {
+type stdioServer struct {
 	t      *testing.T
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	lines  chan string
-	stderr *syncBuf
+	stderr *syncBuffer
 	nextID int
-	exited chan error
-	mu     sync.Mutex
+	done   chan struct{}
 }
 
-// stdio starts the server in stdio mode, initializes the session and
-// answers the tool list once, as the INTERFACES section assumes. The
-// recorded calls are then forgotten.
-func (e *env) stdio(extra map[string]string, args ...string) *stdioSrv {
-	e.t.Helper()
-	s := e.stdioRaw(extra, args...)
-	s.initialize()
-	s.listTools()
-	e.fake.Reset()
-	return s
-}
-
-func (e *env) stdioRaw(extra map[string]string, args ...string) *stdioSrv {
-	e.t.Helper()
-	cmd := exec.Command(binPath, append([]string{"stdio"}, args...)...)
-	cmd.Dir = e.dir
-	cmd.Env = e.vars(extra)
-	stdin, err := cmd.StdinPipe()
+// startStdio starts the server in stdio mode and sends initialize.
+func startStdio(t *testing.T, env []string, args ...string) *stdioServer {
+	t.Helper()
+	cmd := exec.Command(binaryPath, append([]string{"stdio"}, args...)...)
+	cmd.Env = env
+	cmd.Dir = t.TempDir()
+	in, err := cmd.StdinPipe()
 	if err != nil {
-		e.t.Fatal(err)
+		t.Fatal(err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	out, err := cmd.StdoutPipe()
 	if err != nil {
-		e.t.Fatal(err)
+		t.Fatal(err)
 	}
-	s := &stdioSrv{t: e.t, cmd: cmd, stdin: stdin, lines: make(chan string, 100), stderr: &syncBuf{}, exited: make(chan error, 1)}
+	s := &stdioServer{t: t, cmd: cmd, stdin: in, lines: make(chan string, 64), stderr: &syncBuffer{}, done: make(chan struct{})}
 	cmd.Stderr = s.stderr
 	if err := cmd.Start(); err != nil {
-		e.t.Fatal(err)
+		t.Fatalf("cannot start the server: %v", err)
 	}
-	go readLines(stdout, s.lines)
-	go func() { s.exited <- cmd.Wait() }()
-	e.t.Cleanup(func() {
-		_ = s.stdin.Close()
-		select {
-		case <-s.exited:
-		case <-time.After(5 * time.Second):
-			_ = s.cmd.Process.Kill()
+	go func() {
+		r := bufio.NewReaderSize(out, 1<<20)
+		for {
+			line, err := r.ReadString('\n')
+			if strings.TrimSpace(line) != "" {
+				s.lines <- line
+			}
+			if err != nil {
+				close(s.lines)
+				return
+			}
 		}
-	})
+	}()
+	go func() { _ = cmd.Wait(); close(s.done) }()
+	t.Cleanup(s.stop)
 	return s
 }
 
-func (s *stdioSrv) send(v any) {
-	s.t.Helper()
-	b, _ := json.Marshal(v)
-	if _, err := s.stdin.Write(append(b, '\n')); err != nil {
-		s.t.Fatalf("write to server: %v", err)
+func (s *stdioServer) stop() {
+	_ = s.stdin.Close()
+	select {
+	case <-s.done:
+	case <-time.After(10 * time.Second):
+		_ = s.cmd.Process.Kill()
+		<-s.done
 	}
 }
 
-func (s *stdioSrv) request(method string, params any, timeout time.Duration) rpcMsg {
+// exitCode closes standard input and returns the exit code of the server.
+func (s *stdioServer) exitCode() int {
+	s.stop()
+	return s.cmd.ProcessState.ExitCode()
+}
+
+func (s *stdioServer) send(msg any) {
 	s.t.Helper()
-	s.mu.Lock()
+	b, err := json.Marshal(msg)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if _, err := s.stdin.Write(append(b, '\n')); err != nil {
+		s.t.Fatalf("cannot write to the server: %v", err)
+	}
+}
+
+// request sends one JSON-RPC request and waits for its answer.
+func (s *stdioServer) request(method string, params any) rpcMessage {
+	s.t.Helper()
 	s.nextID++
 	id := s.nextID
-	s.mu.Unlock()
 	msg := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
 	if params != nil {
 		msg["params"] = params
 	}
 	s.send(msg)
-	deadline := time.After(timeout)
+	deadline := time.After(150 * time.Second)
 	for {
 		select {
 		case line, ok := <-s.lines:
 			if !ok {
-				s.t.Fatalf("server closed stdout; stderr: %s", s.stderr.String())
+				s.t.Fatalf("the server ended before it answered %s; stderr:\n%s", method, s.stderr.String())
 			}
-			var m rpcMsg
-			if json.Unmarshal([]byte(line), &m) != nil {
-				s.t.Fatalf("stdout line is not JSON-RPC: %q", line)
+			var m rpcMessage
+			if err := json.Unmarshal([]byte(line), &m); err != nil {
+				s.t.Fatalf("the server wrote a line that is not JSON: %q", line)
 			}
 			if string(m.ID) == fmt.Sprint(id) {
 				return m
 			}
 		case <-deadline:
-			s.t.Fatalf("no answer to %s within %v; stderr: %s", method, timeout, s.stderr.String())
+			s.t.Fatalf("no answer to %s", method)
 		}
 	}
 }
 
-func (s *stdioSrv) initialize() {
+func (s *stdioServer) initialize() rpcMessage {
 	s.t.Helper()
 	m := s.request("initialize", map[string]any{
-		"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
-		"clientInfo": map[string]any{"name": "aqltests", "version": "0"},
-	}, 30*time.Second)
-	if m.Error != nil {
-		s.t.Fatalf("initialize: %v", m.Error.Message)
-	}
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "aqltest", "version": "0"},
+	})
 	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	return m
 }
 
-type toolInfo struct {
+type toolDef struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	InputSchema struct {
@@ -319,36 +286,34 @@ type toolInfo struct {
 	Annotations map[string]any `json:"annotations"`
 }
 
-func (s *stdioSrv) listTools() []toolInfo {
+func (s *stdioServer) listTools() []toolDef {
 	s.t.Helper()
-	m := s.request("tools/list", map[string]any{}, 120*time.Second)
-	return parseTools(s.t, m)
-}
-
-func parseTools(t *testing.T, m rpcMsg) []toolInfo {
-	t.Helper()
+	m := s.request("tools/list", map[string]any{})
 	if m.Error != nil {
-		t.Fatalf("tools/list: %v", m.Error.Message)
+		s.t.Fatalf("tools/list failed: %v", m.Error.Message)
 	}
 	var r struct {
-		Tools []toolInfo `json:"tools"`
+		Tools []toolDef `json:"tools"`
 	}
 	if err := json.Unmarshal(m.Result, &r); err != nil {
-		t.Fatalf("tools/list result: %v", err)
+		s.t.Fatal(err)
 	}
 	return r.Tools
 }
 
-type toolResult struct {
-	text    string
-	isError bool
+// callTool calls a tool and returns the text of its result and the mark
+// isError. A JSON-RPC error fails the test.
+func (s *stdioServer) callTool(name string, args map[string]any) (string, bool) {
+	s.t.Helper()
+	m := s.request("tools/call", map[string]any{"name": name, "arguments": args})
+	if m.Error != nil {
+		s.t.Fatalf("tools/call %s gave a JSON-RPC error: %d %s", name, m.Error.Code, m.Error.Message)
+	}
+	return toolText(s.t, m.Result)
 }
 
-func parseToolResult(t *testing.T, m rpcMsg) toolResult {
+func toolText(t *testing.T, raw json.RawMessage) (string, bool) {
 	t.Helper()
-	if m.Error != nil {
-		t.Fatalf("tools/call answered with a JSON-RPC error: %d %s", m.Error.Code, m.Error.Message)
-	}
 	var r struct {
 		Content []struct {
 			Type string `json:"type"`
@@ -356,175 +321,124 @@ func parseToolResult(t *testing.T, m rpcMsg) toolResult {
 		} `json:"content"`
 		IsError bool `json:"isError"`
 	}
-	if err := json.Unmarshal(m.Result, &r); err != nil {
-		t.Fatalf("tool result: %v", err)
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatalf("tool result is not an object: %s", raw)
 	}
 	if len(r.Content) != 1 || r.Content[0].Type != "text" {
-		t.Fatalf("tool result must have exactly one text: %s", m.Result)
+		t.Fatalf("tool result has not exactly one text: %s", raw)
 	}
-	return toolResult{text: r.Content[0].Text, isError: r.IsError}
+	return r.Content[0].Text, r.IsError
 }
 
-func (s *stdioSrv) call(tool string, args map[string]any, timeout time.Duration) toolResult {
+func (s *stdioServer) query(stmt string) (string, bool) {
 	s.t.Helper()
-	m := s.request("tools/call", map[string]any{"name": tool, "arguments": args}, timeout)
-	return parseToolResult(s.t, m)
+	return s.callTool("query", map[string]any{"query": stmt})
 }
 
-func (s *stdioSrv) query(stmt string) toolResult {
+func (s *stdioServer) execute(stmt string) (string, bool) {
 	s.t.Helper()
-	return s.call("query", map[string]any{"query": stmt}, 120*time.Second)
+	return s.callTool("execute", map[string]any{"statement": stmt})
 }
 
-func (s *stdioSrv) execute(stmt string) toolResult {
-	s.t.Helper()
-	return s.call("execute", map[string]any{"statement": stmt}, 120*time.Second)
-}
+// ---------------------------------------------------------------------
+// MCP over HTTP
 
-// closeAndWait closes standard input and gives the exit code.
-func (s *stdioSrv) closeAndWait() int {
-	s.t.Helper()
-	_ = s.stdin.Close()
-	select {
-	case err := <-s.exited:
-		s.exited <- err
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return ee.ExitCode()
-		}
-		if err != nil {
-			s.t.Fatalf("wait: %v", err)
-		}
-		return 0
-	case <-time.After(20 * time.Second):
-		s.t.Fatalf("server did not end after EOF")
-	}
-	return -1
-}
-
-// ---- MCP over HTTP ----
-
-type httpSrv struct {
+type httpServer struct {
 	t      *testing.T
-	base   string
+	url    string
 	cmd    *exec.Cmd
-	stderr *syncBuf
-	exited chan error
+	stderr *syncBuffer
+	done   chan struct{}
 }
 
 func freePort(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
-	ln.Close()
+	addr := l.Addr().String()
+	l.Close()
 	return addr
 }
 
-func (e *env) http(extra map[string]string, args ...string) *httpSrv {
-	e.t.Helper()
-	addr := freePort(e.t)
-	cmd := exec.Command(binPath, append([]string{"http", "listen=" + addr}, args...)...)
-	cmd.Dir = e.dir
-	cmd.Env = e.vars(extra)
-	s := &httpSrv{t: e.t, base: "http://" + addr + "/mcp", cmd: cmd, stderr: &syncBuf{}, exited: make(chan error, 1)}
-	cmd.Stderr = s.stderr
-	cmd.Stdout = s.stderr
+// startHTTP starts the server in http mode on a free loopback port.
+func startHTTP(t *testing.T, env []string, args ...string) *httpServer {
+	t.Helper()
+	addr := freePort(t)
+	cmd := exec.Command(binaryPath, append([]string{"http", "listen=" + addr}, args...)...)
+	cmd.Env = env
+	cmd.Dir = t.TempDir()
+	h := &httpServer{t: t, url: "http://" + addr + "/mcp", cmd: cmd, stderr: &syncBuffer{}, done: make(chan struct{})}
+	cmd.Stderr = h.stderr
 	if err := cmd.Start(); err != nil {
-		e.t.Fatal(err)
+		t.Fatal(err)
 	}
-	go func() { s.exited <- cmd.Wait() }()
-	e.t.Cleanup(func() {
-		// Windows cannot send SIGTERM to a process; the process is ended
-		// there at once.
-		if runtime.GOOS == "windows" {
-			_ = cmd.Process.Kill()
-		} else {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-		}
+	go func() { _ = cmd.Wait(); close(h.done) }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(os.Interrupt)
 		select {
-		case <-s.exited:
+		case <-h.done:
 		case <-time.After(10 * time.Second):
 			_ = cmd.Process.Kill()
+			<-h.done
 		}
 	})
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		c, err := net.DialTimeout("tcp", addr, time.Second)
+	for i := 0; i < 200; i++ {
+		c, err := net.Dial("tcp", addr)
 		if err == nil {
 			c.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			e.t.Fatalf("http server did not start; stderr: %s", s.stderr.String())
+			return h
 		}
 		select {
-		case err := <-s.exited:
-			e.t.Fatalf("http server ended: %v; stderr: %s", err, s.stderr.String())
-		case <-time.After(50 * time.Millisecond):
+		case <-h.done:
+			t.Fatalf("the http server ended; stderr:\n%s", h.stderr.String())
+		case <-time.After(25 * time.Millisecond):
 		}
 	}
-	return s
+	t.Fatalf("the http server does not listen; stderr:\n%s", h.stderr.String())
+	return nil
 }
 
 type httpAnswer struct {
 	status int
-	msg    rpcMsg
-	raw    string
 	header http.Header
+	body   []byte
+	msg    rpcMessage
 }
 
-type httpClient struct {
-	s       *httpSrv
-	headers map[string]string
-	session string
-	nextID  int
-}
-
-func (s *httpSrv) client(headers map[string]string) *httpClient {
-	return &httpClient{s: s, headers: headers}
-}
-
-func (c *httpClient) post(body any, timeout time.Duration) httpAnswer {
-	t := c.s.t
-	t.Helper()
-	b, _ := json.Marshal(body)
-	req, _ := http.NewRequest("POST", c.s.base, bytes.NewReader(b))
+// post sends one JSON-RPC request with the headers.
+func (h *httpServer) post(method string, params any, headers map[string]string) httpAnswer {
+	h.t.Helper()
+	msg := map[string]any{"jsonrpc": "2.0", "id": 1, "method": method}
+	if params != nil {
+		msg["params"] = params
+	}
+	b, _ := json.Marshal(msg)
+	req, err := http.NewRequest("POST", h.url, bytes.NewReader(b))
+	if err != nil {
+		h.t.Fatal(err)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("MCP-Protocol-Version", "2025-06-18")
-	for k, v := range c.headers {
+	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	if c.session != "" {
-		req.Header.Set("Mcp-Session-Id", c.session)
-	}
-	hc := &http.Client{Timeout: timeout}
-	resp, err := hc.Do(req)
+	client := &http.Client{Timeout: 150 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("POST /mcp: %v", err)
+		h.t.Fatalf("POST %s: %v", method, err)
 	}
 	defer resp.Body.Close()
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-		c.session = sid
-	}
-	data, _ := io.ReadAll(resp.Body)
-	a := httpAnswer{status: resp.StatusCode, raw: string(data), header: resp.Header.Clone()}
-	payload := data
+	body, _ := io.ReadAll(resp.Body)
+	a := httpAnswer{status: resp.StatusCode, header: resp.Header, body: body}
+	payload := body
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		sc := bufio.NewScanner(bytes.NewReader(data))
-		sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
 		payload = nil
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.HasPrefix(line, "data:") {
-				d := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-				var m rpcMsg
-				if json.Unmarshal([]byte(d), &m) == nil && len(m.ID) > 0 {
-					payload = []byte(d)
-				}
+		for _, l := range strings.Split(string(body), "\n") {
+			if strings.HasPrefix(l, "data:") {
+				payload = []byte(strings.TrimSpace(strings.TrimPrefix(l, "data:")))
 			}
 		}
 	}
@@ -534,231 +448,79 @@ func (c *httpClient) post(body any, timeout time.Duration) httpAnswer {
 	return a
 }
 
-func (c *httpClient) request(method string, params any, timeout time.Duration) httpAnswer {
-	c.nextID++
-	msg := map[string]any{"jsonrpc": "2.0", "id": c.nextID, "method": method}
-	if params != nil {
-		msg["params"] = params
+func initParams() map[string]any {
+	return map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "aqltest", "version": "0"},
 	}
-	return c.post(msg, timeout)
 }
 
-func (c *httpClient) initialize() httpAnswer {
-	a := c.request("initialize", map[string]any{
-		"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
-		"clientInfo": map[string]any{"name": "aqltests", "version": "0"},
-	}, 30*time.Second)
-	if a.status == 200 {
-		c.post(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}, 30*time.Second)
-	}
-	return a
-}
+// ---------------------------------------------------------------------
+// JSON helpers
 
-func (c *httpClient) query(stmt string) toolResult {
-	c.s.t.Helper()
-	a := c.request("tools/call", map[string]any{"name": "query", "arguments": map[string]any{"query": stmt}}, 120*time.Second)
-	if a.status != 200 {
-		c.s.t.Fatalf("tools/call: status %d: %s", a.status, a.raw)
-	}
-	return parseToolResult(c.s.t, a.msg)
-}
-
-// ---- assertions ----
-
-func wantResult(t *testing.T, got toolResult, want string) {
+// objectKeys returns the member names of a JSON object in their order.
+func objectKeys(t *testing.T, raw []byte) []string {
 	t.Helper()
-	if got.isError {
-		t.Fatalf("tool result is an error: %s\nwant: %s", got.text, want)
-	}
-	if got.text != want {
-		t.Fatalf("tool result\n got: %s\nwant: %s", got.text, want)
-	}
-}
-
-func wantError(t *testing.T, got toolResult, want string) {
-	t.Helper()
-	if !got.isError {
-		t.Fatalf("tool result is not an error: %s\nwant error: %s", got.text, want)
-	}
-	if got.text != want {
-		t.Fatalf("error message\n got: %s\nwant: %s", got.text, want)
-	}
-}
-
-func wantErrorPrefix(t *testing.T, got toolResult, prefix string) {
-	t.Helper()
-	if !got.isError {
-		t.Fatalf("tool result is not an error: %s", got.text)
-	}
-	if !strings.HasPrefix(got.text, prefix) {
-		t.Fatalf("error message\n got: %s\nwant prefix: %s", got.text, prefix)
-	}
-}
-
-func (e *env) wantNoCall() {
-	e.t.Helper()
-	if c := e.fake.Calls(); len(c) != 0 {
-		e.t.Fatalf("FakeAha recorded calls: %s", e.fake.describeCalls())
-	}
-}
-
-func (e *env) wantNoWrite() {
-	e.t.Helper()
-	if w := e.fake.writeCalls(); len(w) != 0 {
-		e.t.Fatalf("FakeAha recorded a write request: %s %s", w[0].Method, w[0].Path)
-	}
-}
-
-// wantCalls checks that the recorded calls are exactly these, each
-// "METHOD /path", in this order.
-func (e *env) wantCalls(want ...string) {
-	e.t.Helper()
-	var got []string
-	for _, c := range e.fake.Calls() {
-		got = append(got, c.Method+" "+c.Path)
-	}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		e.t.Fatalf("calls\n got: %v\nwant: %v", got, want)
-	}
-}
-
-// wantCallSet checks the calls without regard to their order.
-func (e *env) wantCallSet(want ...string) {
-	e.t.Helper()
-	count := map[string]int{}
-	for _, c := range e.fake.Calls() {
-		count[c.Method+" "+c.Path]++
-	}
-	for _, w := range want {
-		count[w]--
-	}
-	for k, n := range count {
-		if n != 0 {
-			e.t.Fatalf("calls differ at %s (%+d); got: %s", k, n, e.fake.describeCalls())
-		}
-	}
-}
-
-func (e *env) lastBody(method, path string) string {
-	e.t.Helper()
-	var body string
-	found := false
-	for _, c := range e.fake.Calls() {
-		if c.Method == method && c.Path == path {
-			body = string(c.Body)
-			found = true
-		}
-	}
-	if !found {
-		e.t.Fatalf("no %s call on %s; calls: %s", method, path, e.fake.describeCalls())
-	}
-	return body
-}
-
-func (e *env) wantBody(method, path, want string) {
-	e.t.Helper()
-	if got := e.lastBody(method, path); got != want {
-		e.t.Fatalf("body of %s %s\n got: %s\nwant: %s", method, path, got, want)
-	}
-}
-
-// orderedObject reads a JSON object and keeps the order of its members.
-type member struct {
-	key string
-	val json.RawMessage
-}
-
-func orderedObject(t *testing.T, text string) []member {
-	t.Helper()
-	dec := json.NewDecoder(strings.NewReader(text))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
-		t.Fatalf("not a JSON object: %s", text)
+		t.Fatalf("not a JSON object: %s", raw)
 	}
-	var out []member
+	var keys []string
 	for dec.More() {
 		k, err := dec.Token()
 		if err != nil {
-			t.Fatalf("bad JSON object: %v", err)
+			t.Fatal(err)
 		}
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			t.Fatalf("bad JSON value: %v", err)
+		keys = append(keys, k.(string))
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			t.Fatal(err)
 		}
-		out = append(out, member{key: k.(string), val: v})
 	}
-	return out
+	return keys
 }
 
-func keysOf(ms []member) []string {
-	var out []string
-	for _, m := range ms {
-		out = append(out, m.key)
-	}
-	return out
-}
-
-func memberOf(t *testing.T, ms []member, key string) json.RawMessage {
+// rows returns the records of a read result as raw objects.
+func rows(t *testing.T, result string) []json.RawMessage {
 	t.Helper()
-	for _, m := range ms {
-		if m.key == key {
-			return m.val
-		}
+	var r struct {
+		Records []json.RawMessage `json:"records"`
 	}
-	t.Fatalf("no member %q in %v", key, keysOf(ms))
-	return nil
+	if err := json.Unmarshal([]byte(result), &r); err != nil {
+		t.Fatalf("not a read result: %s", result)
+	}
+	return r.Records
 }
 
-func hasMember(ms []member, key string) bool {
-	for _, m := range ms {
-		if m.key == key {
-			return true
-		}
-	}
-	return false
-}
-
-// rows gives the rows of a read result, each with the order of its labels.
-func rows(t *testing.T, text string) [][]member {
+func member(t *testing.T, raw []byte, name string) json.RawMessage {
 	t.Helper()
-	ms := orderedObject(t, text)
-	var raw []json.RawMessage
-	if err := json.Unmarshal(memberOf(t, ms, "records"), &raw); err != nil {
-		t.Fatal(err)
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("not a JSON object: %s", raw)
 	}
-	var out [][]member
-	for _, r := range raw {
-		out = append(out, orderedObject(t, string(r)))
-	}
-	return out
+	return m[name]
 }
 
-func lines(s string) []string {
-	var out []string
-	for _, l := range strings.Split(s, "\n") {
-		if l != "" {
-			out = append(out, l)
+func jsonString(raw json.RawMessage, s *string) error { return json.Unmarshal(raw, s) }
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
 		}
 	}
-	return out
+	return true
 }
 
-func hasLine(s, line string) bool {
-	for _, l := range strings.Split(s, "\n") {
-		if l == line {
-			return true
-		}
-	}
-	return false
-}
+var featureFields = []string{"id", "name", "status", "release", "initiative", "epic", "assigned_to", "product", "start_date", "due_date", "tags", "score", "progress", "description", "created_at", "updated_at", "url"}
 
-func waitFor(cond func() bool, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return true
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return cond()
-}
+var productFields = []string{"key", "name", "product_line", "parent", "description", "created_at", "url"}
+
+const featureFieldList = "id, name, status, release, initiative, epic, assigned_to, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url"
+
+const featureCustomList = "custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers, custom.value_score"

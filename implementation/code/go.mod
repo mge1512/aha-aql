@@ -1,10 +1,13 @@
-// generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+// generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 
 module github.com/mge1512/aha-aql
 
 go 1.25.5
 
-require github.com/mark3labs/mcp-go v1.6.0
+require (
+	github.com/mark3labs/mcp-go v1.6.0
+	github.com/mge1512/aql/go/aql v0.8.0
+)
 
 require (
 	github.com/google/jsonschema-go v0.4.2 // indirect

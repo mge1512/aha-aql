@@ -2,28 +2,27 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: mcp-server-aha-aql
 Upstream-Contact: Matthias G. Eckermann <mge@mailbox.org>
 Source: https://github.com/mge1512/aha-aql
-Comment: generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+Comment: generated from spec aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 
 Files: *
 Copyright: 2026 Matthias G. Eckermann <mge@mailbox.org>
 License: MIT
 
-Files: vendor/*
-Copyright: The authors of the vendored Go modules, see vendor/modules.txt
-License: MIT and BSD-3-Clause and Apache-2.0
-Comment: The vendored modules carry their own license files.
+Files: vendor/github.com/mark3labs/mcp-go/*
+Copyright: 2024 Anthropic, PBC
+License: MIT
+
+Files: vendor/github.com/mge1512/aql/*
+Copyright: 2026 Matthias G. Eckermann <mge@mailbox.org>
+License: MIT
+Comment: The license of libaql is in vendor/github.com/mge1512/aql/go/aql/LICENSE.
+
+Files: vendor/github.com/google/* vendor/github.com/spf13/* vendor/github.com/yosida95/* vendor/github.com/santhosh-tekuri/*
+Copyright: the respective authors
+License: various
+Comment: Indirect dependencies of mcp-go. Each directory has the license
+ file of its module.
 
 License: MIT
- The MIT License. The full text is at https://opensource.org/license/mit
- and https://spdx.org/licenses/MIT.html. On Debian systems the text is
- also in /usr/share/common-licenses/ when the package base-files has it.
-
-License: BSD-3-Clause
- The 3-clause BSD license. The full text is at
- https://spdx.org/licenses/BSD-3-Clause.html. On Debian systems the text
- is in /usr/share/common-licenses/BSD.
-
-License: Apache-2.0
- The Apache License, Version 2.0. The full text is at
- https://www.apache.org/licenses/LICENSE-2.0. On Debian systems the text
- is in /usr/share/common-licenses/Apache-2.0.
+ The MIT License. The full text is at https://opensource.org/licenses/MIT
+ and in /usr/share/common-licenses on systems that ship it.

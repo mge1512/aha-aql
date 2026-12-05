@@ -1,74 +1,33 @@
-<!-- generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e -->
+<!-- generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd -->
 
 # mcp-server-aha-aql
 
-mcp-server-aha-aql is an MCP server for the Aha! product management service.
-MCP (Model Context Protocol) is the protocol that a language model host uses
-to call tools. A language model works with Aha! through one query language,
-AQL (Aha Query Language), and two tools:
+mcp-server-aha-aql is a small MCP server for Aha!, the product management
+service. MCP (Model Context Protocol) is the protocol that connects a
+language model to tools. The server gives the model two tools and one
+language, AQL. AQL is a small SQL dialect:
 
-- `query` reads records.
-- `execute` creates, changes or deletes one record.
-
-You can also call the two tools from a shell, without a language model.
+- the tool `query` reads (SELECT, DESCRIBE);
+- the tool `execute` changes one record (INSERT, UPDATE, DELETE).
 
 The server calls the Aha! REST API, version 1, at
-`https://<subdomain>.aha.io/api/v1`. It sends requests to no other host. The
-only other host that it connects to is an HTTPS proxy from the environment.
+`https://<subdomain>.aha.io/api/v1`. It sends requests to no other host.
 
 ## Installation
 
-The server is one static binary. Packages are built on the Open Build
-Service (OBS). There is no installation with `curl`.
-
-On openSUSE and SUSE Linux Enterprise:
+The packages come from the Open Build Service (OBS). There is no
+installation with curl.
 
 ```
-sudo zypper install mcp-server-aha-aql
+zypper install mcp-server-aha-aql      # openSUSE, SUSE Linux Enterprise
+dnf install mcp-server-aha-aql         # Fedora
+apt install mcp-server-aha-aql         # Debian, Ubuntu
 ```
 
-On Fedora:
-
-```
-sudo dnf install mcp-server-aha-aql
-```
-
-On Debian and Ubuntu:
-
-```
-sudo apt install mcp-server-aha-aql
-```
-
-To build from source, you need Go 1.25.5 or later and `pandoc`:
-
-```
-make build
-make man
-make test
-sudo make install
-```
-
-On Windows the binary has the name `mcp-server-aha-aql.exe`.
-
-The tests that need the fake Aha! account of the test suite run on Linux
-only, because only there does the server take its trust store from
-`SSL_CERT_FILE`. On macOS and Windows these tests are skipped, and the tests
-of the command line, the configuration, the version and the start of the MCP
-protocol run.
-
-`make build` runs `go mod vendor` the first time. A package build uses the
-vendor tarball (`make vendor-tarball`) and needs no network.
+A container image is built from the `Containerfile`. Its entry point is
+http mode on `127.0.0.1:8080`.
 
 ## Invocation
-
-The first word of the command line selects the mode.
-
-| Word | Effect |
-|---|---|
-| `stdio` | MCP on standard input and standard output |
-| `http` | MCP on HTTP, endpoint `/mcp` |
-| `query` | One call of the tool `query`, then the program ends |
-| `execute` | One call of the tool `execute`, then the program ends |
 
 ```
 mcp-server-aha-aql stdio   [subdomain=NAME] [api-key-file=PATH] [default-product=PRODUCT] [read-only=true]
@@ -78,17 +37,26 @@ mcp-server-aha-aql execute statement=STATEMENT [dry-run=true] [subdomain=NAME] [
 mcp-server-aha-aql --version
 ```
 
-An unknown first word gets this message, and the exit code is 2:
+The first word selects the mode:
 
-```
-error: unknown transport 'websocket'. Valid: stdio, http, query, execute
-```
+| Word | Effect |
+|---|---|
+| `stdio` | MCP on standard input and output. An MCP host starts the server as a subprocess. |
+| `http` | MCP on HTTP: `POST /mcp` and `GET /mcp`. The default address is `127.0.0.1:8080`; change it with `listen=HOST:PORT`. |
+| `query` | Manual mode: one call of the tool `query`, then the program ends. |
+| `execute` | Manual mode: one call of the tool `execute`, then the program ends. |
+
+An unknown first word gives
+`error: unknown transport '<word>'. Valid: stdio, http, query, execute`
+and the exit code 2.
 
 ### stdio mode
 
-An MCP host starts the server as a subprocess. The host gives the settings
-as arguments or as environment variables. An example for a host
-configuration, with the credential in a file that only you can read:
+```
+mcp-server-aha-aql stdio subdomain=mycompany api-key-file=/home/me/.config/aha/api-key default-product=DEMO
+```
+
+An example for an MCP host configuration:
 
 ```yaml
 mcpServers:
@@ -97,8 +65,20 @@ mcpServers:
     command: ["mcp-server-aha-aql", "stdio", "subdomain=mycompany", "api-key-file=/home/me/.config/aha/api-key", "default-product=DEMO"]
 ```
 
-The key file must not be readable by the group or by other users. If it is,
-the server does not start. Run `chmod 600` on the file.
+The same with the credential in the environment of the server process:
+
+```yaml
+mcpServers:
+  aha:
+    type: local
+    command: ["mcp-server-aha-aql", "stdio", "default-product=DEMO"]
+    environment:
+      AHA_SUBDOMAIN: mycompany
+      AHA_API_KEY: "<the API key>"
+```
+
+With the second form the configuration file of the host has a secret.
+Protect that file as you protect a key file.
 
 ### http mode
 
@@ -106,33 +86,27 @@ the server does not start. Run `chmod 600` on the file.
 mcp-server-aha-aql http listen=127.0.0.1:8080 subdomain=mycompany
 ```
 
-The default listen address is `127.0.0.1:8080`. In http mode the server has
-no credential of its own. Every HTTP request must have these headers:
+The server starts without a credential. Every HTTP request brings its
+own credential in the header `Aha-Api-Key`. Without the option
+`subdomain` and without `AHA_SUBDOMAIN`, every request also brings the
+account name in the header `Aha-Subdomain`. The server refuses:
 
-| Header | Content |
-|---|---|
-| `Aha-Api-Key` | The Aha! API key (or an OAuth2 access token) for this request |
-| `Aha-Subdomain` | The account name. Optional when the server has the setting subdomain |
+- a request with an `Origin` header (status 403);
+- a request without a usable `Aha-Api-Key` (status 400);
+- a request for another account than the account of the server (status 403).
 
-The server refuses a request:
+The server keeps no MCP session and no data of a request after its answer.
+It speaks plain HTTP. On an address that is not a loopback address, put a
+TLS endpoint in front of the server: every request has a credential. The
+server then writes a warning at start.
 
-- with status 403 when it has an `Origin` header (a request from a web page),
-- with status 400 when the credential is missing,
-- with status 400 when there is no account name, or the account name has the wrong form,
-- with status 403 when the account name is not the account of the server.
-
-In http mode the server keeps no MCP session. Its answers have no header
-`Mcp-Session-Id`, and the server ignores this header in a request. Every
-HTTP request is handled on its own.
-
-The http transport speaks plain HTTP. If the listen address is not a
-loopback address, put a TLS endpoint in front of the server. The server then
-writes a warning. The package has the systemd unit
-`mcp-server-aha-aql.service` for this mode.
+The package installs the systemd unit `mcp-server-aha-aql.service`, which
+starts http mode on `127.0.0.1:8080`.
 
 ### Manual mode
 
-The statement is in double quotes, because AQL writes text in single quotes:
+AQL writes text in single quotes, so put the statement in double quotes
+on a shell:
 
 ```
 mcp-server-aha-aql query query="SELECT id, name, status FROM features WHERE release = 'DEMO-R-3'"
@@ -140,140 +114,92 @@ mcp-server-aha-aql query query=- < statement.aql
 mcp-server-aha-aql execute dry-run=true statement="UPDATE features SET status = 'Shipped' WHERE id = 'DEMO-23'"
 ```
 
-With `query=-` or `statement=-` the server reads the statement from standard
-input. With `dry-run=true` the tool `execute` checks the statement
-completely and sends no write request.
-
-The tool result goes to standard output. An error goes to standard error as
-one line that starts with `error: `.
+Standard output gets the tool result as JSON text and a line break. On an
+error, standard error gets one line that starts with `error: `. With
+`dry-run=true`, `execute` checks the statement completely and sends no
+write request.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | The tool returned a result. In stdio and http mode: the server ended normally |
-| 1 | The statement failed. In http mode: the listen address cannot be bound |
-| 2 | The command line or the configuration is wrong |
+| 0 | Manual mode: the tool returned a result. stdio and http: the server ended normally. |
+| 1 | Manual mode: the statement failed. http: the address cannot be bound. |
+| 2 | The command line or the configuration is wrong. |
 
 ## Tools
 
-### query
+| Tool | Parameter | Description |
+|---|---|---|
+| `query` | `query`: one AQL statement | Reads from Aha! with one SELECT or DESCRIBE statement. It only reads. |
+| `execute` | `statement`: one AQL statement | Changes ONE record with one INSERT, UPDATE or DELETE statement. It is not offered when `read-only` is true. Each call writes one log line to standard error. |
 
-Reads from Aha! with one AQL statement. It has one parameter, `query`. It
-only reads (annotation readOnlyHint).
+The server also offers one MCP prompt, `start` ("How to start with AQL").
+
+Examples of AQL:
 
 ```
-SELECT fields FROM entity [WHERE field = 'value' [AND ...]] [GROUP BY field] [ORDER BY field [DESC]] [LIMIT n]
-DESCRIBE entity
+SELECT key, name FROM products
+DESCRIBE features
+SELECT id, name, status FROM features WHERE release = 'DEMO-R-3'
+SELECT status, COUNT(*) FROM features WHERE product = 'DEMO' GROUP BY status
+SELECT f.name, r.name FROM features f JOIN releases r ON f.release = r.id WHERE f.product = 'DEMO'
+UPDATE features SET status = 'In design', assigned_to = 'me' WHERE id = 'DEMO-23'
+INSERT INTO comments (parent, body) VALUES ('DEMO-23', 'It''s ready.')
 ```
 
 Entities: products, releases, features, epics, requirements, initiatives,
-goals, ideas, comments, users, statuses, me. `DESCRIBE entity` lists the
-fields of an entity, also the custom fields of your account. Custom fields
-are written `custom.key`.
-
-Examples:
-
-```
-SELECT id, name, status FROM features WHERE release = 'DEMO-R-3'
-SELECT status, COUNT(*) FROM features WHERE product = 'DEMO' GROUP BY status
-SELECT name FROM statuses WHERE product = 'DEMO' AND entity = 'features'
-SELECT email FROM me
-```
-
-A result is a JSON object with `entity`, `scope`, `count`, `total` (when
-rows were cut), `truncated` (when the cut was not asked for), `records` and
-`note`. A read returns at most 200 rows, and 50 without a LIMIT.
-
-### execute
-
-Changes ONE record in Aha! with one AQL statement. It has one parameter,
-`statement`. It can delete data (annotation destructiveHint). With
-`read-only=true` the server does not offer this tool.
-
-```
-INSERT INTO entity (parent, field, ...) VALUES ('parent id', 'value', ...)
-UPDATE entity SET field = 'value', ... WHERE id = 'id'
-DELETE FROM entity WHERE id = 'id'
-```
-
-A condition after `WHERE id = '...'` is a guard: `AND status = 'In design'`.
-If a guard is not true, nothing is changed. Custom fields are set with
-UPDATE only.
-
-In stdio and http mode, every call of `execute` writes one log line to
-standard error:
-
-```
-2026-11-25T08:00:00Z execute account=mycompany op=update entity=features id=DEMO-1 result=ok
-```
-
-The line has no value of a field, no text of the statement and no
-credential.
-
-### Server instructions and the prompt `start`
-
-The answers to `initialize` and to `server/discover` have server
-instructions. They tell the language model where to start:
-`SELECT key, name FROM products`, then `DESCRIBE` for the field names. The
-MCP host decides whether the language model sees them.
-
-The server also has one MCP prompt, `start` ("How to start with AQL"). It
-has no argument. When you pick it in the MCP host, the host puts a short
-guide to the first statements into the conversation.
-
-A statement that fails is a normal tool result. The result is marked as an
-error (`isError`), and its text tells the language model what to write
-instead. Protocol errors are JSON-RPC errors.
+goals, ideas, comments, users, statuses, me. Custom fields are written
+`custom.key`; `DESCRIBE entity` lists them.
 
 ## Configuration
 
-Every setting has an option. Some settings also have an environment
-variable. An option takes precedence over its variable.
+Every setting has an option. An option takes precedence over its
+environment variable.
 
 | Option | Variable | Value | Default |
 |---|---|---|---|
-| `subdomain` | `AHA_SUBDOMAIN` | The account name before `.aha.io` | none |
-| `api-key-file` | none | The path of a file with the credential (not in http mode) | none |
-| `default-product` | `AHA_DEFAULT_PRODUCT` | Key, numeric id or name of a product; examples use its key | none |
-| `read-only` | `AHA_READ_ONLY` | `true` or `false`. With `true` the tool `execute` is not offered | `false` |
+| `subdomain` | `AHA_SUBDOMAIN` | The account name: the part of the address before `.aha.io` | none |
+| `api-key-file` | none | The path of a file with the credential. Only its owner may read it (`chmod 600`). Not in http mode | none |
+| `default-product` | `AHA_DEFAULT_PRODUCT` | The key, numeric id or name of a product. Examples use its key | none |
+| `read-only` | `AHA_READ_ONLY` | `true` or `false`. With `true`, `execute` is not offered | `false` |
 | `listen` | none | `host:port` for http mode | `127.0.0.1:8080` |
-| `dry-run` | none | `true` or `false`, word `execute` only | `false` |
-| `query` | none | The statement for the word `query`, or `-` | required |
-| `statement` | none | The statement for the word `execute`, or `-` | required |
+| `dry-run` | none | `true` or `false`, for `execute` in manual mode | `false` |
+| `query` | none | The statement of manual mode `query`, or `-` for standard input | required |
+| `statement` | none | The statement of manual mode `execute`, or `-` for standard input | required |
 
-The credential comes from the key file. Without the option `api-key-file`,
-it comes from the variable `AHA_API_KEY` (stdio mode and manual mode only).
-No option takes the credential itself, because other users of the system can
-see the arguments of a process.
-
-The server reads these environment variables and no others:
+Environment variables:
 
 | Variable | Use |
 |---|---|
 | `AHA_SUBDOMAIN` | The setting subdomain |
-| `AHA_API_KEY` | The credential in stdio mode and manual mode |
+| `AHA_API_KEY` | The credential in stdio mode and manual mode, without `api-key-file`. Not read in http mode |
 | `AHA_DEFAULT_PRODUCT` | The setting default_product |
 | `AHA_READ_ONLY` | The setting read_only |
-| `HTTPS_PROXY`, `https_proxy` | The proxy for the connection to Aha! (read by the Go standard library) |
-| `NO_PROXY`, `no_proxy` | Hosts that are reached without the proxy (read by the Go standard library) |
-| `SSL_CERT_FILE`, `SSL_CERT_DIR` | The trust store on Linux (read by the Go standard library). They have no effect on macOS and Windows |
+| `HTTPS_PROXY`, `https_proxy` | The HTTPS proxy for the connection to Aha! (read by the Go standard library) |
+| `NO_PROXY`, `no_proxy` | Hosts that are reached without the proxy |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | The trust store on Linux |
 
-The server always checks the certificate of `<subdomain>.aha.io`, also inside
-the tunnel of a proxy, against the trust store of the platform. On Linux
-`SSL_CERT_FILE` and `SSL_CERT_DIR` can name that trust store. On macOS the
-trust store is the keychain, and on Windows it is the certificate store of
-the system. If a proxy ends the TLS connection itself, put the certificate
-authority of the proxy into the trust store: on Linux with `SSL_CERT_FILE`,
-on macOS into the keychain, and on Windows into the certificate store of the
-system. No setting turns the check off.
+No other variable changes a setting. The command line has no option that
+takes the credential itself, because other users can see the arguments
+of a process.
 
-## Container image
+The credential is an Aha! API key or an OAuth2 access token. This version
+has no OAuth flow. The server checks the certificate of Aha! against the
+trust store of the platform; no setting turns this check off.
 
-The `Containerfile` builds an image `FROM scratch`. The image has the
-certificate authorities of its build as its trust store. The server in the
-image runs in http mode on `127.0.0.1:8080`. To publish the port of the
-container, set `listen=0.0.0.0:8080` in the command, and put a TLS endpoint in
-front of the server.
+## Build
+
+```
+make build      # go mod vendor, the libaql check, a static binary (CGO_ENABLED=0)
+make test       # the test suite in independent_tests/
+make man        # the man page, with pandoc
+make install    # binary, man page and systemd unit
+make clean
+```
+
+The build needs Go 1.25.5 or later. Its direct dependencies are
+`github.com/mark3labs/mcp-go` v1.6.0 and `github.com/mge1512/aql/go/aql`
+v0.8.0 (libaql).
 
 ## License
 
-MIT. See the file `LICENSE`.
+MIT. See `LICENSE`.

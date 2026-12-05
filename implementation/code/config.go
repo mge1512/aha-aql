@@ -1,19 +1,24 @@
-// generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+// generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 
 package main
+
+// load-configuration: the first word, the options, the four AHA_ variables
+// and the credential.
 
 import (
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"regexp"
+	"runtime"
 	"strings"
 )
 
-// Settings is the configuration of the process (TYPES: Settings).
+// Settings are the settings of the process.
 type Settings struct {
 	Subdomain      string
-	KeyFile        string
+	APIKeyFile     string
 	DefaultProduct string
 	ReadOnly       bool
 	Listen         string
@@ -22,232 +27,237 @@ type Settings struct {
 	HasStatement   bool
 }
 
-type option struct {
-	key      string
-	words    []string
-	variable string
+// Config is the result of load-configuration.
+type Config struct {
+	Mode     string // stdio, http, manual
+	Word     string
+	Settings Settings
+	Account  *Account
 }
 
-// options is the first table of load-configuration, in its order.
-var options = []option{
-	{"subdomain", []string{"stdio", "http", "query", "execute"}, "AHA_SUBDOMAIN"},
-	{"api-key-file", []string{"stdio", "query", "execute"}, ""},
-	{"default-product", []string{"stdio", "http", "query", "execute"}, "AHA_DEFAULT_PRODUCT"},
-	{"read-only", []string{"stdio", "http", "query", "execute"}, "AHA_READ_ONLY"},
-	{"listen", []string{"http"}, ""},
-	{"dry-run", []string{"execute"}, ""},
-	{"query", []string{"query"}, ""},
-	{"statement", []string{"execute"}, ""},
-}
+// startError is a start message: one line on standard error, exit code 2.
+type startError struct{ msg string }
 
-func optionFor(key, word string) bool {
-	for _, o := range options {
-		if o.key == key {
-			for _, w := range o.words {
-				if w == word {
-					return true
-				}
-			}
+func (e *startError) Error() string { return e.msg }
+
+var reSubdomain = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// validCredential matches ^[!-~]{1,4096}$.
+func validCredential(s string) bool {
+	if len(s) < 1 || len(s) > 4096 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '!' || s[i] > '~' {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-func optionsOfWord(word string) string {
+var optionOrder = []string{"subdomain", "api-key-file", "default-product", "read-only", "listen", "dry-run", "query", "statement"}
+
+var optionWords = map[string]map[string]bool{
+	"subdomain":       {"stdio": true, "http": true, "query": true, "execute": true},
+	"api-key-file":    {"stdio": true, "query": true, "execute": true},
+	"default-product": {"stdio": true, "http": true, "query": true, "execute": true},
+	"read-only":       {"stdio": true, "http": true, "query": true, "execute": true},
+	"listen":          {"http": true},
+	"dry-run":         {"execute": true},
+	"query":           {"query": true},
+	"statement":       {"execute": true},
+}
+
+var optionVariable = map[string]string{
+	"subdomain":       "AHA_SUBDOMAIN",
+	"default-product": "AHA_DEFAULT_PRODUCT",
+	"read-only":       "AHA_READ_ONLY",
+}
+
+func optionsOf(word string) string {
 	var out []string
-	for _, o := range options {
-		if optionFor(o.key, word) {
-			out = append(out, o.key)
+	for _, k := range optionOrder {
+		if optionWords[k][word] {
+			out = append(out, k)
 		}
 	}
 	return strings.Join(out, ", ")
 }
 
-// startError is a start message with exit code 2.
-type startError struct{ msg string }
-
-func startErr(format string, args ...any) *startError {
-	return &startError{msg: "error: " + fmt.Sprintf(format, args...)}
-}
-
-func isLoopbackHost(listen string) bool {
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		host = listen
-	}
-	host = strings.Trim(host, "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 // loadConfiguration is load-configuration. warn writes a warning line.
-func loadConfiguration(args []string, getenv func(string) string, warn func(string)) (string, Settings, *Account, *startError) {
-	var s Settings
-	s.Listen = "127.0.0.1:8080"
-	if len(args) == 0 {
-		return "", s, nil, startErr("unknown transport ''. Valid: stdio, http, query, execute")
+func loadConfiguration(args []string, getenv func(string) string, warn func(string)) (*Config, *startError) {
+	fail := func(format string, a ...any) (*Config, *startError) {
+		return nil, &startError{msg: "error: " + fmt.Sprintf(format, a...)}
 	}
-	word := args[0]
-	mode := ""
+	// Step 1.
+	word := ""
+	if len(args) > 0 {
+		word = args[0]
+	}
+	cfg := &Config{Word: word}
 	switch word {
 	case "stdio", "http":
-		mode = word
+		cfg.Mode = word
 	case "query", "execute":
-		mode = "manual"
+		cfg.Mode = "manual"
 	default:
-		return "", s, nil, startErr("unknown transport '%s'. Valid: stdio, http, query, execute", word)
+		return fail("unknown transport '%s'. Valid: stdio, http, query, execute", word)
 	}
-	type pair struct{ k, v string }
-	var pairs []pair
+	// Step 2.
+	opts := map[string]string{}
+	type kv struct{ k, v string }
+	var list []kv
 	for i, a := range args[1:] {
 		k, v, ok := strings.Cut(a, "=")
 		if !ok || k == "" {
-			return "", s, nil, startErr("argument %d is not key=value", i+1)
+			return fail("argument %d is not key=value", i+1)
 		}
-		pairs = append(pairs, pair{k, v})
+		list = append(list, kv{k, v})
 	}
-	if mode == "http" {
-		for _, p := range pairs {
+	// Step 3.
+	if word == "http" {
+		for _, p := range list {
 			if p.k == "api-key-file" {
-				return "", s, nil, startErr("http mode has no option api-key-file. Each request brings its credential in the header Aha-Api-Key")
+				return fail("http mode has no option api-key-file. Each request brings its credential in the header Aha-Api-Key")
 			}
 		}
 	}
-	given := map[string]string{}
-	for _, p := range pairs {
-		if !optionFor(p.k, word) {
-			return "", s, nil, startErr("unknown option '%s' for %s. Options: %s", p.k, word, optionsOfWord(word))
+	// Step 4.
+	for _, p := range list {
+		if !optionWords[p.k][word] {
+			return fail("unknown option '%s' for %s. Options: %s", p.k, word, optionsOf(word))
 		}
-		if _, dup := given[p.k]; dup {
-			return "", s, nil, startErr("option '%s' is given twice", p.k)
+		if _, dup := opts[p.k]; dup {
+			return fail("option '%s' is given twice", p.k)
 		}
-		given[p.k] = p.v
+		opts[p.k] = p.v
 	}
-	// values and their source names (the variable stands for the key)
-	src := map[string]string{}
-	val := map[string]string{}
-	for _, o := range options {
-		if v, ok := given[o.key]; ok {
-			val[o.key], src[o.key] = v, o.key
-		} else if o.variable != "" {
-			if v := getenv(o.variable); v != "" {
-				val[o.key], src[o.key] = v, o.variable
-			}
+	// Step 5.
+	source := map[string]string{} // key -> name for G04
+	for k := range opts {
+		source[k] = k
+	}
+	for k, v := range optionVariable {
+		if _, given := opts[k]; given {
+			continue
+		}
+		if ev := getenv(v); ev != "" {
+			opts[k] = ev
+			source[k] = v
 		}
 	}
+	// Step 6.
+	st := &cfg.Settings
 	for _, k := range []string{"read-only", "dry-run"} {
-		if v, ok := val[k]; ok {
-			switch v {
-			case "true":
-				if k == "read-only" {
-					s.ReadOnly = true
-				} else {
-					s.DryRun = true
-				}
-			case "false":
-			default:
-				return "", s, nil, startErr("%s must be true or false", src[k])
+		v, ok := opts[k]
+		if !ok {
+			continue
+		}
+		switch v {
+		case "true":
+			if k == "read-only" {
+				st.ReadOnly = true
+			} else {
+				st.DryRun = true
 			}
+		case "false":
+		default:
+			return fail("%s must be true or false", source[k])
 		}
 	}
-	if v, ok := val["subdomain"]; ok {
+	if v, ok := opts["subdomain"]; ok {
 		v = strings.ToLower(v)
 		if !reSubdomain.MatchString(v) {
-			return "", s, nil, startErr("%s must be the account name before .aha.io, for example mycompany", src["subdomain"])
+			return fail("%s must be the account name before .aha.io, for example mycompany", source["subdomain"])
 		}
-		s.Subdomain = v
+		st.Subdomain = v
 	}
-	if v, ok := val["default-product"]; ok {
+	if v, ok := opts["default-product"]; ok {
 		if v == "" {
-			return "", s, nil, startErr("default-product must be a product key, id or name")
+			return fail("%s must be a product key, id or name", source["default-product"])
 		}
-		s.DefaultProduct = v
+		st.DefaultProduct = v
 	}
-	if v, ok := val["api-key-file"]; ok {
+	if v, ok := opts["api-key-file"]; ok {
 		if v == "" {
-			return "", s, nil, startErr("api-key-file must be a file path")
+			return fail("api-key-file must be a file path")
 		}
-		s.KeyFile = v
+		st.APIKeyFile = v
 	}
-	if v, ok := val["listen"]; ok {
-		s.Listen = v
+	if word == "http" {
+		st.Listen = "127.0.0.1:8080"
+		if v, ok := opts["listen"]; ok {
+			st.Listen = v
+		}
+		host, _, err := net.SplitHostPort(st.Listen)
+		if err != nil {
+			host = st.Listen
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if !(strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())) {
+			warn("warning: the listen address is not a loopback address. Every request has a credential: put a TLS endpoint in front of the server")
+		}
 	}
-	if mode == "http" && !isLoopbackHost(s.Listen) {
-		warn("warning: the listen address is not a loopback address. Every request has a credential: put a TLS endpoint in front of the server")
+	if v, ok := opts["query"]; ok {
+		st.Statement, st.HasStatement = v, true
 	}
-	switch word {
-	case "query":
-		s.Statement, s.HasStatement = val["query"], has(given, "query")
-	case "execute":
-		s.Statement, s.HasStatement = val["statement"], has(given, "statement")
+	if v, ok := opts["statement"]; ok {
+		st.Statement, st.HasStatement = v, true
 	}
-	if mode == "http" {
+	// Step 7.
+	if word == "http" {
 		if getenv("AHA_API_KEY") != "" {
 			warn("warning: AHA_API_KEY is not read in http mode. Each request brings its credential in the header Aha-Api-Key")
 		}
-		return mode, s, nil, nil
+		return cfg, nil
 	}
-	if s.Subdomain == "" {
-		return "", s, nil, startErr("no Aha! account. Use subdomain=NAME or set AHA_SUBDOMAIN")
+	// Step 8.
+	if st.Subdomain == "" {
+		return fail("no Aha! account. Use subdomain=NAME or set AHA_SUBDOMAIN")
 	}
-	var cred string
-	if s.KeyFile != "" {
-		c, err := readKeyFile(s.KeyFile)
+	// Step 9.
+	if st.APIKeyFile != "" {
+		p := st.APIKeyFile
+		fi, err := os.Stat(p)
 		if err != nil {
-			return "", s, nil, err
+			if os.IsNotExist(err) {
+				return fail("no usable credential in %s: no such file", p)
+			}
+			return fail("no usable credential in %s: cannot be read", p)
 		}
-		cred = c
-	} else {
-		raw := getenv("AHA_API_KEY")
-		if raw == "" {
-			return "", s, nil, startErr("no credential. Use api-key-file=PATH or set AHA_API_KEY")
+		if !fi.Mode().IsRegular() {
+			return fail("no usable credential in %s: not a regular file", p)
 		}
-		cred = strings.TrimSpace(raw)
+		f, err := os.Open(p)
+		if err != nil {
+			return fail("no usable credential in %s: cannot be read", p)
+		}
+		defer f.Close()
+		if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+			return fail("%s can be read by other users. Run: chmod 600 %s", p, p)
+		}
+		buf, err := io.ReadAll(io.LimitReader(f, 4097))
+		if err != nil {
+			return fail("no usable credential in %s: cannot be read", p)
+		}
+		cred := strings.TrimSpace(string(buf))
 		if cred == "" {
-			return "", s, nil, startErr("no usable credential in AHA_API_KEY: empty")
+			return fail("no usable credential in %s: empty", p)
 		}
-		if !reCredential.MatchString(cred) {
-			return "", s, nil, startErr("no usable credential in AHA_API_KEY: not a single value of at most 4096 printable characters")
+		if !validCredential(cred) {
+			return fail("no usable credential in %s: not a single value of at most 4096 printable characters", p)
 		}
+		cfg.Account = &Account{Subdomain: st.Subdomain, Credential: cred}
+		return cfg, nil
 	}
-	return mode, s, &Account{Subdomain: s.Subdomain, Credential: cred}, nil
-}
-
-func has(m map[string]string, k string) bool { _, ok := m[k]; return ok }
-
-// readKeyFile is step 9 of load-configuration.
-func readKeyFile(path string) (string, *startError) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", startErr("no usable credential in %s: no such file", path)
-		}
-		return "", startErr("no usable credential in %s: cannot be read", path)
-	}
-	if !fi.Mode().IsRegular() {
-		return "", startErr("no usable credential in %s: not a regular file", path)
-	}
-	fh, err := os.Open(path)
-	if err != nil {
-		return "", startErr("no usable credential in %s: cannot be read", path)
-	}
-	defer fh.Close()
-	if permissionBits && fi.Mode().Perm()&0o077 != 0 {
-		return "", startErr("%s can be read by other users. Run: chmod 600 %s", path, path)
-	}
-	data, err := io.ReadAll(io.LimitReader(fh, 4097))
-	if err != nil {
-		return "", startErr("no usable credential in %s: cannot be read", path)
-	}
-	cred := strings.TrimSpace(string(data))
+	// Step 10.
+	cred := strings.TrimSpace(getenv("AHA_API_KEY"))
 	if cred == "" {
-		return "", startErr("no usable credential in %s: empty", path)
+		return fail("no credential. Use api-key-file=PATH or set AHA_API_KEY")
 	}
-	if !reCredential.MatchString(cred) {
-		return "", startErr("no usable credential in %s: not a single value of at most 4096 printable characters", path)
+	if !validCredential(cred) {
+		return fail("no usable credential in AHA_API_KEY: not a single value of at most 4096 printable characters")
 	}
-	return cred, nil
+	cfg.Account = &Account{Subdomain: st.Subdomain, Credential: cred}
+	return cfg, nil
 }

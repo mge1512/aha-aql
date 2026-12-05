@@ -1,21 +1,20 @@
 Source: mcp-server-aha-aql
-Section: utils
+Section: net
 Priority: optional
 Maintainer: Matthias G. Eckermann <mge@mailbox.org>
 Build-Depends: debhelper-compat (= 13), golang-go (>= 2:1.25~), pandoc
 Standards-Version: 4.6.2
 Homepage: https://github.com/mge1512/aha-aql
 Rules-Requires-Root: no
-X-PCD-Spec-SHA256: caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+X-PCD-Spec-SHA256: 3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 
 Package: mcp-server-aha-aql
 Architecture: any
 Depends: ${misc:Depends}
-Built-Using: ${misc:Built-Using}
 Description: MCP server for Aha! with the query language AQL
- mcp-server-aha-aql is an MCP server for the Aha! product management
- service. A language model reads and changes Aha! records through one
- query language, AQL, and two tools: query reads, and execute changes
- one record. The server runs on standard input and output (stdio), on
- HTTP (http), or as a command that makes one tool call (query, execute).
- The package has a systemd unit for the http mode.
+ mcp-server-aha-aql is a small MCP server for the Aha! product management
+ service. A language model reads with the tool query (SELECT, DESCRIBE)
+ and changes one record with the tool execute (INSERT, UPDATE, DELETE),
+ both in AQL, a small SQL dialect. The server speaks MCP over standard
+ input and output and over HTTP. The package has a systemd unit for the
+ http mode.

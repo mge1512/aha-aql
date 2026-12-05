@@ -1,15 +1,17 @@
-// generated from spec: aha-aql.spec.md sha256:caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e
+// generated from spec: aha-aql.spec.md sha256:3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd
 
 // Command mcp-server-aha-aql is an MCP server for the Aha! product
-// management service. A language model reads and changes Aha! records
-// through one query language, AQL, and two tools: query and execute.
+// management service. A language model works with Aha! through one query
+// language, AQL, and two tools: query reads, and execute changes one
+// record.
 //
 // Invocation:
 //
-//	mcp-server-aha-aql stdio   [subdomain=NAME] [api-key-file=PATH] [default-product=PRODUCT] [read-only=true]
-//	mcp-server-aha-aql http    [listen=HOST:PORT] [subdomain=NAME] [default-product=PRODUCT] [read-only=true]
-//	mcp-server-aha-aql query   query=STATEMENT [options]
-//	mcp-server-aha-aql execute statement=STATEMENT [dry-run=true] [options]
+//	mcp-server-aha-aql stdio          serve over stdin/stdout
+//	mcp-server-aha-aql http           serve over HTTP (default: 127.0.0.1:8080)
+//	mcp-server-aha-aql http listen=host:port
+//	mcp-server-aha-aql query query=STATEMENT
+//	mcp-server-aha-aql execute statement=STATEMENT [dry-run=true]
 package main
 
 import (
@@ -17,145 +19,126 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"runtime"
 	"syscall"
 	"time"
 
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// serverVersion is the version of the spec; the build can set it with
-// -ldflags "-X main.serverVersion=...".
-var serverVersion = "0.24.0"
+// specSHA256 is the SHA-256 of the specification this binary is built from.
+const specSHA256 = "3826ed91af1f035bdf6002bdf1a63d0d55ee619da62e4c14ef3a27bc423edffd"
 
-// specSHA256 is the SHA256 of the specification this binary was translated from.
-const specSHA256 = "caab507ed82ebcb6a9f2c7ea6c55bfadfed1208642edbdd0229d95aee417348e"
+// serverVersion is set by the build (-ldflags "-X main.serverVersion=...").
+var serverVersion = "0.25.0"
 
-var permissionBits = runtime.GOOS != "windows"
-
-var stderr io.Writer = os.Stderr
+func warnLine(s string) { fmt.Fprintln(os.Stderr, s) }
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "--version" || args[0] == "-version") {
+		fmt.Printf("mcp-server-aha-aql %s spec:%s\n", serverVersion, specSHA256)
+		return
+	}
+	cfg, serr := loadConfiguration(args, os.Getenv, warnLine)
+	if serr != nil {
+		fmt.Fprintln(os.Stderr, serr.msg)
+		os.Exit(2)
+	}
+	switch cfg.Mode {
+	case "stdio":
+		os.Exit(runStdio(cfg))
+	case "http":
+		os.Exit(runHTTP(cfg))
+	default:
+		os.Exit(runManual(cfg))
+	}
 }
 
-func run(args []string) int {
-	if len(args) > 0 && args[0] == "--version" {
-		fmt.Printf("mcp-server-aha-aql %s spec:%s\n", serverVersion, specSHA256)
+func runStdio(cfg *Config) int {
+	stateMu.Lock()
+	processState = &reqState{acct: *cfg.Account, ek: &exampleKeyState{defaultProduct: cfg.Settings.DefaultProduct}}
+	stateMu.Unlock()
+	s := newMCPServer(cfg.Settings.ReadOnly)
+	if err := server.ServeStdio(s); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
+		fmt.Fprintf(os.Stderr, "stdio error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runHTTP(cfg *Config) int {
+	s := newMCPServer(cfg.Settings.ReadOnly)
+	settings := cfg.Settings
+	mcpHTTP := server.NewStreamableHTTPServer(s, server.WithStateLess(true), server.WithHTTPContextFunc(httpContext))
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", accountMiddleware(&settings, mcpHTTP))
+	ln, err := net.Listen("tcp", settings.Listen)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: cannot listen on %s: %v\n", settings.Listen, err)
+		return 1
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+	fmt.Fprintf(os.Stderr, "mcp-server-aha-aql %s listens on http://%s/mcp\n", serverVersion, ln.Addr())
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		return 0
+	case err := <-errc:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "error: http server: %v\n", err)
+			return 1
+		}
 		return 0
 	}
-	a := &app{client: newAhaClient()}
-	mode, settings, acct, serr := loadConfiguration(args, os.Getenv, a.diag)
-	if serr != nil {
-		a.diag(serr.msg)
-		return 2
-	}
-	a.mode, a.settings, a.acct = mode, settings, acct
-	a.ek = a.newExampleKey()
-	switch mode {
-	case "stdio":
-		return a.runStdio()
-	case "http":
-		return a.runHTTP()
-	}
-	return a.runManual(args[0])
 }
 
 // runManual is manual-mode.
-func (a *app) runManual(word string) int {
+func runManual(cfg *Config) int {
+	word := cfg.Word
 	key := "query"
 	if word == "execute" {
 		key = "statement"
 	}
-	if !a.settings.HasStatement {
-		a.diag(fmt.Sprintf("error: %s needs %s=STATEMENT, or %s=- to read the statement from standard input", word, key, key))
+	st := cfg.Settings
+	if !st.HasStatement {
+		fmt.Fprintf(os.Stderr, "error: %s needs %s=STATEMENT, or %s=- to read the statement from standard input\n", word, key, key)
 		return 2
 	}
-	stmt := a.settings.Statement
+	stmt := st.Statement
 	if stmt == "-" {
-		data, err := io.ReadAll(os.Stdin)
+		b, err := io.ReadAll(os.Stdin)
 		if err != nil {
-			a.diag("error: standard input cannot be read")
+			fmt.Fprintln(os.Stderr, "error: standard input cannot be read")
 			return 2
 		}
-		stmt = string(data)
+		stmt = string(b)
 	}
-	if word == "execute" && a.settings.ReadOnly {
-		a.diag("error: execute is not available, because read-only is true (option read-only or variable AHA_READ_ONLY)")
+	if word == "execute" && st.ReadOnly {
+		fmt.Fprintln(os.Stderr, "error: execute is not available, because read-only is true (option read-only or variable AHA_READ_ONLY)")
 		return 2
 	}
-	ctx := context.Background()
+	sess := newSession(*cfg.Account, &exampleKeyState{defaultProduct: st.DefaultProduct})
 	var text string
-	var err *AqlError
+	var aerr *AqlError
 	if word == "query" {
-		text, err = a.queryTool(ctx, map[string]any{"query": stmt})
+		text, aerr = runQuery(sess, map[string]any{"query": stmt})
 	} else {
-		text, err = a.executeTool(ctx, map[string]any{"statement": stmt}, a.settings.DryRun, false)
+		text, _, aerr = runExecute(sess, map[string]any{"statement": stmt}, st.DryRun)
 	}
-	if err != nil {
-		a.diag("error: " + err.Msg)
+	if aerr != nil {
+		fmt.Fprintln(os.Stderr, "error: "+aerr.Msg)
 		return 1
 	}
-	fmt.Fprintln(os.Stdout, text)
-	return 0
-}
-
-// runStdio is the stdio transport of the deployment template.
-func (a *app) runStdio() int {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	ss := server.NewStdioServer(a.newMCPServer())
-	ss.SetErrorLogger(log.New(&diagWriter{a}, "", log.LstdFlags))
-	if err := ss.Listen(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
-		a.diag("error: stdio: " + err.Error())
-		return 1
-	}
-	return 0
-}
-
-type diagWriter struct{ a *app }
-
-func (d *diagWriter) Write(p []byte) (int, error) {
-	d.a.errMu.Lock()
-	defer d.a.errMu.Unlock()
-	return stderr.Write(p)
-}
-
-// runHTTP is the streamable-http transport of the deployment template.
-func (a *app) runHTTP() int {
-	ln, err := net.Listen("tcp", a.settings.Listen)
-	if err != nil {
-		a.diag(fmt.Sprintf("error: cannot listen on %s: %v", a.settings.Listen, err))
-		return 1
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	hs := server.NewStreamableHTTPServer(a.newMCPServer(), server.WithEndpointPath("/mcp"),
-		// The server keeps no MCP session: no Mcp-Session-Id is given, and
-		// one in a request is ignored.
-		server.WithStateLess(true))
-	mux := http.NewServeMux()
-	mux.Handle("/mcp", a.accountMiddleware(hs))
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(ln) }()
-	a.diag("mcp-server-aha-aql " + serverVersion + ": listening on http://" + ln.Addr().String() + "/mcp")
-	select {
-	case <-ctx.Done():
-	case err := <-errc:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			a.diag("error: http: " + err.Error())
-			return 1
-		}
-	}
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(sctx)
-	_ = hs.Shutdown(sctx)
+	fmt.Println(text)
 	return 0
 }
