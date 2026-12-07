@@ -1,11 +1,13 @@
 #!/bin/bash
 # aha-checks.sh - the checks 1 to 26 of the aha-aql notes (section 6), and
-# check 27 for the watchers of a record
+# the checks 27 and 28 for fields that the server does not have yet
 #
 # Sends the requests that mcp-server-aha-aql 0.20.0 would send, with curl,
 # and prints what Aha! answers. Use a product that can be thrown away.
-# Check 27 is different: no version of the server sends its requests yet.
-# It collects the facts for a field watchers.
+# The checks 27 and 28 are different: no version of the server sends their
+# requests yet. They collect the facts for new fields. Check 27 is for the
+# watchers. Check 28 is for the creator of a feature and of an epic, the
+# epic of a feature, and the assignee and the release of an epic.
 #
 # Usage:
 #   aha-checks.sh products [TEXT]
@@ -26,6 +28,12 @@
 #                         with watchers does. The script creates 1 release,
 #                         1 feature and 1 epic in the test product and
 #                         deletes them at the end
+#   aha-checks.sh epics   check 28 alone: how the API shows the creator of a
+#                         feature and of an epic, and what an update does
+#                         that sets the epic of a feature, or the assignee
+#                         or the release of an epic. The script creates
+#                         2 releases, 1 feature and 1 epic in the test
+#                         product and deletes them at the end
 #
 # Settings, from the environment:
 #   AHA_SUBDOMAIN       the account name, as in https://NAME.aha.io
@@ -37,8 +45,9 @@
 #                       DEMO-123. A name must be the name of one product only
 #   AHA_CHECK_SHORT=1   write part: only the checks 3, 25 and 26. The script
 #                       then creates 2 releases, 1 initiative and 1 feature
-#   AHA_CHECK_KEEP=1    write part and check 27: keep the records at the end
-#   AHA_CHECK_PAUSE=1   write part and check 27: wait for Enter before the
+#   AHA_CHECK_KEEP=1    write part, checks 27 and 28: keep the records at
+#                       the end
+#   AHA_CHECK_PAUSE=1   write part, checks 27 and 28: wait for Enter before the
 #                       records are deleted, so that you can look at them
 #                       in Aha!
 #   AHA_CHECK_WATCHER   check 27: the e-mail address of a second user of the
@@ -71,7 +80,7 @@ set -u
 MODE=${1:-}
 FILTER=${2:-}
 case "$MODE" in
-    show|read|write|watchers|products) ;;
+    show|read|write|watchers|epics|products) ;;
     *) sed -n '2,/^# Needs/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 
@@ -1440,13 +1449,196 @@ watchers_part() {
     check_27 "$f1" "$e1" "$r1" "$me_email" "$me_id"
 }
 
+# ---------------------------------------------------------------------------
+# Check 28: the creator of a feature and of an epic, the epic of a feature,
+# and the assignee and the release of an epic
+#
+# No version of the server sends these requests yet. The check collects the
+# facts for fields that a later version adds. Its lines name no user.
+# ---------------------------------------------------------------------------
+
+# value_at ROUTE JQ-PROGRAM -> sets VAL to the value as JSON. Returns 1 when
+# the record cannot be read.
+value_at() {
+    VAL=
+    req GET "$1"
+    ok || return 1
+    VAL=$(jq -c "$2" "$OUT" 2> /dev/null)
+    [ -n "$VAL" ] || VAL="(not readable)"
+    return 0
+}
+
+# shown JSON-VALUE -> the value for a line, without an e-mail address
+shown() { case "$1" in *@*) echo "a user" ;; *) echo "$1" ;; esac; }
+
+# sets_28 LABEL ROUTE SET-BODY TEXT-BODY NULL-BODY JQ-PROGRAM WANT
+# Sets a value and reads it. Then it sends empty text and, when the value is
+# still there, the JSON null. WANT is the value that the reading must show,
+# as JSON. Returns 1 when the value could not be set.
+sets_28() {
+    local label=$1 route=$2 set=$3 text=$4 null=$5 prog=$6 want=$7 st st_text st_null
+    req PUT "$route" "$set"; st=$STATUS
+    if [ "$MODE" = show ]; then req PUT "$route" "$text"; req PUT "$route" "$null"; return 0; fi
+    case "$st" in 2??) ;; *) line INFO 28 "$label: PUT is refused: status $st: $(excerpt)"; return 1 ;; esac
+    if ! value_at "$route" "$prog"; then line FAIL 28 "$label: GET $route: status $STATUS: $(excerpt)"; return 1; fi
+    if [ "$VAL" != "$want" ]; then
+        line INFO 28 "$label: PUT has the status $st, and the reading shows $(shown "$VAL"), not the value that was sent"; return 1
+    fi
+    line INFO 28 "$label: PUT sets it (status $st), and the reading shows the value that was sent"
+    req PUT "$route" "$text"; st_text=$STATUS
+    if ! value_at "$route" "$prog"; then line FAIL 28 "$label: GET $route: status $STATUS: $(excerpt)"; return 0; fi
+    case "$st_text" in 2??)
+        if gone "$VAL"; then line INFO 28 "$label: empty text removes the value (status $st_text)"; return 0; fi ;;
+    esac
+    detail "$label sent as empty text: status $st_text, and the value is then $(shown "$VAL")"
+    req PUT "$route" "$null"; st_null=$STATUS
+    if ! value_at "$route" "$prog"; then line FAIL 28 "$label: GET $route: status $STATUS: $(excerpt)"; return 0; fi
+    case "$st_null" in 2??)
+        if gone "$VAL"; then line INFO 28 "$label: the JSON null removes the value (status $st_null). Empty text does not (status $st_text)"; return 0; fi ;;
+    esac
+    line INFO 28 "$label: empty text (status $st_text) and the JSON null (status $st_null) do not remove the value. It is $(shown "$VAL")"
+    return 0
+}
+
+# missing_28 LABEL ROUTE BODY JQ-PROGRAM
+# Sends an update that names a record which does not exist.
+missing_28() {
+    local label=$1 route=$2 body=$3 prog=$4 before st answer
+    if [ "$MODE" = show ]; then req PUT "$route" "$body"; return 0; fi
+    if ! value_at "$route" "$prog"; then line FAIL 28 "$label: GET $route: status $STATUS: $(excerpt)"; return 0; fi
+    before=$VAL
+    req PUT "$route" "$body"; st=$STATUS; answer=$(excerpt)
+    if ! value_at "$route" "$prog"; then line FAIL 28 "$label: GET $route: status $STATUS: $(excerpt)"; return 0; fi
+    case "$st" in
+        2??) if [ "$VAL" = "$before" ]; then
+                 line INFO 28 "an update with $label that does not exist: status $st and no error. The value is still $(shown "$before")"
+             else
+                 line INFO 28 "an update with $label that does not exist: status $st, and the value changed from $(shown "$before") to $(shown "$VAL")"
+             fi ;;
+        *)   line INFO 28 "an update with $label that does not exist: status $st: $answer. The value is then $(shown "$VAL")" ;;
+    esac
+}
+
+# creator_of WHAT ROUTE MEMBER LIST-ROUTE LIST-MEMBER REF MY-ID
+# shellcheck disable=SC2016  # jq programs, not shell
+creator_of() {
+    local what=$1 route=$2 member=$3 lroute=$4 lmember=$5 ref=$6 me=$7 kind who
+    req GET "$route"
+    if [ "$MODE" = show ]; then
+        PARAMS=("fields=reference_num,created_by_user" "per_page=200" "page=1"); req GET "$lroute"; return 0
+    fi
+    if ! ok; then line FAIL 28 "$what read by its id: status $STATUS: $(excerpt)"; return 0; fi
+    kind=$(j --arg m "$member" '.[$m].created_by_user | type')
+    if [ "$kind" = object ]; then
+        who=no; [ "$(j --arg m "$member" '.[$m].created_by_user.id // empty')" = "$me" ] && who=yes
+        line INFO 28 "$what read by its id: created_by_user is an object with the members: $(j --arg m "$member" '.[$m].created_by_user | keys | join(", ")'). It is the user of the key: $who"
+    else
+        line INFO 28 "$what read by its id: created_by_user is not an object. It is: ${kind:-not readable}"
+    fi
+    PARAMS=("fields=reference_num,created_by_user" "per_page=200" "page=1"); req GET "$lroute"
+    if ! ok; then line FAIL 28 "$what in the list $lroute, fields=reference_num,created_by_user: status $STATUS: $(excerpt)"; return 0; fi
+    kind=$(jq -r --arg m "$lmember" --arg r "$ref" '[.[$m][]? | select(.reference_num == $r)][0].created_by_user | if type == "object" then "an object with the members: " + (keys | join(", ")) else "not an object. It is: " + type end' "$OUT" 2> /dev/null)
+    line INFO 28 "$what in the list $lroute, fields=reference_num,created_by_user: created_by_user is ${kind:-not readable}"
+}
+
+# check_28 FEATURE EPIC RELEASE SECOND-RELEASE MY-E-MAIL MY-ID
+# shellcheck disable=SC2016  # jq programs, not shell
+check_28() {
+    local f=$1 e=$2 r1=$3 r2=$4 mail=$5 me=$6 set st infeat=0
+    local p_fepic='.feature.epic_reference_num // .feature.epic.reference_num'
+    local p_frel='.feature.release_reference_num // .feature.release.reference_num'
+    local p_euser='.epic.assigned_to_user | if type == "object" then .email else . end'
+    local p_erel='.epic.release.reference_num // .epic.release_reference_num'
+
+    creator_of "a feature" "/features/$f" feature "/releases/$r1/features" features "$f" "$me"
+    if [ -z "$e" ]; then
+        line SKIP 28 "the test product took no epic, so the other parts of the check do not run"; return 0
+    fi
+    creator_of "an epic" "/epics/$e" epic "/releases/$r1/epics" epics "$e" "$me"
+
+    # The epic of a feature.
+    set=$(jq -cn --arg v "$e" '{feature: {epic: $v}}')
+    sets_28 "the epic of a feature" "/features/$f" "$set" '{"feature":{"epic":""}}' '{"feature":{"epic":null}}' "$p_fepic" "\"$e\""
+    missing_28 "an epic" "/features/$f" "$(jq -cn --arg v "$PRODUCT-E-99999999" '{feature: {epic: $v}}')" "$p_fepic"
+
+    # The assignee of an epic: by the e-mail address, as the server writes
+    # the assignee of a feature, and by the id when that does not set it.
+    set=$(jq -cn --arg v "$mail" '{epic: {assigned_to_user: $v}}')
+    if ! sets_28 "the assignee of an epic, by the e-mail address" "/epics/$e" "$set" '{"epic":{"assigned_to_user":""}}' '{"epic":{"assigned_to_user":null}}' "$p_euser" "\"$mail\""; then
+        set=$(jq -cn --arg v "$me" '{epic: {assigned_to_user: $v}}')
+        sets_28 "the assignee of an epic, by the id" "/epics/$e" "$set" '{"epic":{"assigned_to_user":""}}' '{"epic":{"assigned_to_user":null}}' "$p_euser" "\"$mail\""
+    fi
+
+    # The release of an epic. The feature goes into the epic first, to see
+    # whether a feature moves with its epic.
+    req PUT "/features/$f" "$(jq -cn --arg v "$e" '{feature: {epic: $v}}')"
+    if [ "$MODE" != show ] && value_at "/features/$f" "$p_fepic" && [ "$VAL" = "\"$e\"" ]; then infeat=1; fi
+    req PUT "/epics/$e" "$(jq -cn --arg v "$r2" '{epic: {release: $v}}')"; st=$STATUS
+    if [ "$MODE" = show ]; then
+        req GET "/features/$f"
+    else
+        case "$st" in
+            2??) if ! value_at "/epics/$e" "$p_erel"; then
+                     line FAIL 28 "the release of an epic: GET /epics/$e: status $STATUS: $(excerpt)"
+                 elif [ "$VAL" = "\"$r2\"" ]; then
+                     line INFO 28 "the release of an epic: PUT moves the epic to the other release (status $st)"
+                     if [ $infeat -eq 1 ] && value_at "/features/$f" "$p_frel"; then
+                         if [ "$VAL" = "\"$r2\"" ]; then detail "a feature of the epic moved with it to the other release"
+                         elif [ "$VAL" = "\"$r1\"" ]; then detail "a feature of the epic stayed in its own release"
+                         else detail "a feature of the epic has then the release $VAL"; fi
+                         value_at "/features/$f" "$p_fepic" && detail "the epic of that feature is then $VAL"
+                     fi
+                 else
+                     line INFO 28 "the release of an epic: PUT has the status $st, and the reading shows $VAL, not the other release"
+                 fi ;;
+            *)   line INFO 28 "the release of an epic: PUT is refused: status $st: $(excerpt)" ;;
+        esac
+    fi
+    missing_28 "a release" "/epics/$e" "$(jq -cn --arg v "$PRODUCT-R-99999999" '{epic: {release: $v}}')" "$p_erel"
+    req PUT "/epics/$e" '{"epic":{"release":""}}'; st=$STATUS
+    if [ "$MODE" != show ]; then
+        if value_at "/epics/$e" "$p_erel"; then line INFO 28 "the release of an epic sent as empty text: status $st, and the release is then $VAL"
+        else line FAIL 28 "the release of an epic sent as empty text: GET /epics/$e: status $STATUS: $(excerpt)"; fi
+    fi
+}
+
+# epics_part: the records that check 28 needs, and the check
+epics_part() {
+    local r1 r2 f1 e1='' me_email me_id body
+    echo "Setup: records with the name prefix '$PREFIX' in the product $PRODUCT"
+    req GET /me
+    me_email=$(j '.user.email // empty'); me_id=$(j '.user.id // empty')
+    [ "$MODE" = show ] && { me_email="{my e-mail}"; me_id="{my id}"; }
+    body=$(jq -cn --arg n "$PREFIX R1" '{release: {name: $n}}')
+    create release "/products/$PID/releases" "$body" release || return
+    r1=$REF; CREATED+=("/products/$PID/releases/$r1")
+    body=$(jq -cn --arg n "$PREFIX R2" '{release: {name: $n}}')
+    create "second release" "/products/$PID/releases" "$body" release || return
+    r2=$REF; CREATED+=("/products/$PID/releases/$r2")
+    body=$(jq -cn --arg n "$PREFIX F1" '{feature: {name: $n}}')
+    create feature "/releases/$r1/features" "$body" feature || return
+    f1=$REF; CREATED+=("/features/$f1")
+    body=$(jq -cn --arg n "$PREFIX E1" '{epic: {name: $n}}')
+    req POST "/releases/$r1/epics" "$body"
+    if [ "$MODE" = show ]; then
+        e1="{epic}"; CREATED+=("/epics/{epic}")
+    else
+        e1=$(j '.epic.reference_num // empty')
+        if ok && [ -n "$e1" ]; then CREATED+=("/epics/$e1"); detail "created epic $e1"; else e1=; fi
+    fi
+    if [ -z "$me_id" ] || [ -z "$me_email" ]; then
+        line FAIL 28 "GET /me gave no id or no e-mail address, so the check cannot run"; return 0
+    fi
+    check_28 "$f1" "$e1" "$r1" "$r2" "$me_email" "$me_id"
+}
+
 cleanup_records() {
     local i route
     [ ${#CREATED[@]} -gt 0 ] || return 0
     if [ "${AHA_CHECK_KEEP:-}" = 1 ]; then
         echo "Kept, because AHA_CHECK_KEEP is 1:"; printf '  %s\n' "${CREATED[@]}"; return 0
     fi
-    if [ "${AHA_CHECK_PAUSE:-}" = 1 ] && { [ "$MODE" = write ] || [ "$MODE" = watchers ]; }; then
+    if [ "${AHA_CHECK_PAUSE:-}" = 1 ] && { [ "$MODE" = write ] || [ "$MODE" = watchers ] || [ "$MODE" = epics ]; }; then
         printf 'The records are still there. Look at them in Aha!, then press Enter to delete them: '
         read -r _ < /dev/tty
     fi
@@ -1489,6 +1681,8 @@ if [ "$MODE" = show ]; then
     write_part; cleanup_records
     echo "The requests of check 27, the mode watchers:"
     CREATED=(); watchers_part; cleanup_records
+    echo "The requests of check 28, the mode epics:"
+    CREATED=(); epics_part; cleanup_records
     exit 0
 fi
 
@@ -1520,6 +1714,18 @@ TEXT
     [ "${answer^^}" = "${PRODUCT^^}" ] || { echo "stopped"; exit 1; }
     trap 'echo; echo "interrupted"; AHA_CHECK_PAUSE=0; cleanup_records; exit 130' INT TERM
     watchers_part
+    cleanup_records
+    trap - INT TERM
+elif [ "$MODE" = epics ]; then
+    cat <<TEXT
+Check 28 creates these records in the product $PRODUCT, '$PNAME', of the account $SUB:
+2 releases, 1 feature, and 1 epic where the product takes one. It deletes them at the end.
+TEXT
+    printf 'Type the product key to go on: '
+    read -r answer
+    [ "${answer^^}" = "${PRODUCT^^}" ] || { echo "stopped"; exit 1; }
+    trap 'echo; echo "interrupted"; AHA_CHECK_PAUSE=0; cleanup_records; exit 130' INT TERM
+    epics_part
     cleanup_records
     trap - INT TERM
 else
