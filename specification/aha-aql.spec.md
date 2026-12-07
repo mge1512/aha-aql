@@ -2,7 +2,7 @@
 
 ## META
 Deployment:   mcp-server
-Version:      0.25.0
+Version:      0.26.0
 Spec-Schema:  0.4.0
 Author:       Matthias G. Eckermann <mge@mailbox.org>
 License:      MIT
@@ -109,7 +109,8 @@ RecordId        := ReferenceNumber | NumericId | ProductKey
 // What a statement writes as the id of a record. Products are identified
 // by their key, comments and users by a NumericId, all other records by
 // their ReferenceNumber. A NumericId is accepted wherever a
-// ReferenceNumber is accepted.
+// ReferenceNumber is accepted. A watcher has no id: the watched record and
+// the user name it.
 //
 // The form of a ReferenceNumber gives the kind of the record:
 //   KEY-n      feature        DEMO-23
@@ -212,6 +213,9 @@ DeleteStatement := {
   id:     RecordId,
   guards: Map<FieldName, Value>
 }
+// A watcher has no id of its own. In a DeleteStatement of the entity
+// watchers, id is the parent, which is the watched record, and guards has
+// the one entry user (see resolve-statement and watcher-statement).
 Statement := ReadStatement | DescribeStatement | InsertStatement
            | UpdateStatement | DeleteStatement
 
@@ -231,8 +235,10 @@ ReadResult := {
 
 WriteResult := {
   id:      RecordId or none,          // record that was created, changed or deleted;
-                                      // none in the dry run of an insert
-  values:  Map<FieldName, Value>,     // see insert-statement and update-statement
+                                      // none in the dry run of an insert, and none
+                                      // for watchers, whose values name the parent
+  values:  Map<FieldName, Value>,     // see insert-statement, update-statement
+                                      // and watcher-statement
   message: string
 }
 
@@ -244,6 +250,8 @@ FieldDef := {
   reference_kind: RecordKind or none,   // for type reference
   source:         string,               // where the value is in an API record
   heavy:          Boolean,              // requested from a list only when used
+  named_only:     Boolean,              // never part of *: in a result only when
+                                        // the statement names the field
   writable:       Boolean,
   request_member: string or none        // member of a request body, when it is
                                         // not the name of the field
@@ -262,7 +270,8 @@ EntityDef := {
   account_list:   string or none,              // route of the account-wide list
   name_search:    Boolean,                     // the account-wide list has the parameter q
   parent_filters: List<FieldName>,
-  parent_kind:    RecordKind | any-record | none,   // parent of a new record
+  parent_kind:    RecordKind | any-record | none,   // parent of a new record;
+                                               // any-record: the entry names the kinds
   operations:     set of (create | update | delete),
   custom_record_types: List<string>,           // record types of Aha! whose custom
                                                // fields the entity has; empty: none
@@ -336,7 +345,7 @@ ErrorKind := syntax | bad_name | scope | bad_args | bad_product | wrong_kind
 // api_error:      Aha! answered with another error
 
 FieldType := string | text | number | boolean | date | datetime | status
-           | user | key | reference
+           | user | users | key | reference
 // The type of a catalog field.
 // string:    Short text
 // text:      Long text. Read as plain text
@@ -347,6 +356,8 @@ FieldType := string | text | number | boolean | date | datetime | status
 // status:    The name of a workflow status
 // user:      A user. Read as an e-mail address, or as a name where the
 //            entity says so
+// users:     Several users. Read as their e-mail addresses, joined by a
+//            comma and a space
 // key:       A product key
 // reference: The id of another record
 
@@ -398,8 +409,10 @@ AhaAPI
       q (name search, on the routes that have it). An answer without page
       information is the complete list: total_pages is 1, and total_records
       is the number of its records.
-  ApiGet(route) -> ApiRecord | ApiFailure
-      GET. One record with all its members.
+  ApiGet(route, fields) -> ApiRecord | ApiFailure
+      GET. One record. Without fields the record has its standard
+      members, and `watchers` is not one of them. With fields
+      (comma-separated names of members) the record has these members.
   ApiCreate(route, body) -> ApiRecord | ApiFailure
       POST. Creates one record under the parent of the route.
   ApiUpdate(route, body) -> ApiRecord | ApiFailure
@@ -435,7 +448,9 @@ kind and the same message.
 The server uses no other operation of Aha!, and it sends requests for no
 other host. The only other host that it connects to is an HTTPS proxy that
 the environment gives (see aha-request).
-The bodies of ApiCreate and ApiUpdate are built as write-request says.
+The bodies of ApiCreate and ApiUpdate are built as write-request says. The
+body that changes the watchers of a record is built as watcher-statement
+says.
 
 The answers of Aha! as JSON. An answer with a status from 200 to 299 has a
 JSON object as its body. ApiDelete needs no body. The table says where an
@@ -448,6 +463,7 @@ operation finds its result in that object:
 | ApiGet on /products/{product} | The record of the product, in the member `product`. For each record kind it has a member whose name ends in `_workflow`, for example `feature_workflow` and `epic_workflow`. The value of such a member is an object with the member `id`, the id of a workflow | The workflow of each record kind, as the entity statuses says |
 | ApiGet on /products/{product}/workflows | The member `workflows` is a list. A workflow has the member `id` and the member `workflow_statuses`, a list of objects with `name`, `position` and `complete` | The statuses of each workflow, as the entity statuses says |
 | ApiGet on /custom_field_definitions/{definition}/options | The member `options` is a list of objects with the member `text` | The options, as custom-fields says |
+| ApiGet on a feature or on an epic with fields = `watchers` | The record has the member `watchers`, a list. Each of its objects has the member `id` | The watchers of the record. An answer without that list, or with an object without `id`, does not have this form |
 
 An answer with such a status that does not have this form is a failure:
 Rejected, with the status and the text `the answer has an unknown form`.
@@ -458,12 +474,14 @@ Values in an API record:
 - `tags` of a feature is a list of JSON strings.
 - A member that names a status, a user or another record is an object. The catalog writes its source with a dot: `workflow_status.name`, `assigned_to_user.email`, `feature.reference_num`.
 - A feature names its release, its initiative and its epic in members of their own, for example `release_reference_num`. An epic has `initiative_reference_num` and no `release_reference_num`. It names its release in the object `release`, whose member `reference_num` has the id.
+- A feature and an epic name the user who created them in the object `created_by_user`. It has the members `id`, `name` and `email`, as `assigned_to_user` has.
+- The watchers of a feature and of an epic are the member `watchers`. A record has it only when the parameter `fields` of the request names it. It is a list with one object per watcher, and an object has the members `id`, `name` and `email`. A record without watchers has an empty list. Aha! writes the `id` of a user as a JSON string or as a JSON number. Two ids are the same when their digits are the same.
 - The success metric of a goal is the object `success_metric`. Its member `name` has the text of the metric, and its member `workflow_status` has the status of the goal. A goal has no member `workflow_status` of its own.
 - A timestamp is a JSON string in an ISO 8601 form, for example `2026-02-02T08:00:00.000Z`. evaluate-condition reads it as a point in time. The result of a comparison does not depend on the number of digits after the seconds, and it does not depend on how the zone is written.
 
-The parameter `fields` of ApiList names top-level members only. For the
-API source `workflow_status.name` it names `workflow_status`, and each
-name is there once.
+The parameter `fields` of ApiList and of ApiGet names top-level members
+only. For the API source `workflow_status.name` it names
+`workflow_status`, and each name is there once.
 
 Test double: FakeAha. FakeAha is an HTTPS server outside the server
 process, and it is the HTTPS proxy of the test. A test gives the server
@@ -499,16 +517,20 @@ streams, the exit code, and the requests that arrive at FakeAha.
 - Every answer of FakeAha has the JSON form of the section above. A record is in the member with its singular name, and a list is in the member with the name of the last part of the route. `description` and `theme` are objects with the member `body`.
 - ApiList returns pages of `per_page` records with correct `total_records` and `total_pages`.
 - A record of a list has the members of the parameter `fields`, and `id`.
+- A feature or an epic that is read by its id without the parameter `fields` has no member `watchers`. With the parameter it has the members that the parameter names, and `id`.
 - `q` is a search for the text inside `name`, without regard to case.
 - A route for a record that the fixture does not have is answered with the status 404.
 - ApiCreate gives the new record the next free reference number.
+- ApiCreate of a feature or of an epic makes the current user the one watcher of the new record, and `created_by_user` of the new record names the current user. Aha! does both.
 - ApiCreate on a goal route needs the member `success_metric` with a `name` that is not empty. Without that member the answer has the status 400 and the body `{"error":"Required parameter missing: success_metric"}`. With an empty name it has the status 400 and the body `{"error":"Validation failed","errors":{"message":"Success metric cannot be blank"}}`. The new goal has the status of `success_metric.workflow_status`, and without that member the first status of the workflow of goals.
 - ApiUpdate on a goal takes the status from the member `workflow_status` of the goal. It ignores the member `success_metric`, as Aha! does: the answer has the status 200, and the text of the success metric is the old one.
 - ApiList on /custom_field_definitions returns the custom field definitions of the fixture account as one list without page information, in the order of the table below. A test can tell FakeAha to add a definition.
 - ApiGet on /custom_field_definitions/{id}/options returns the options of that definition in their order.
 - A record that is read by its id has the member `custom_fields`. A product that is read with ApiGet on /products/{id}, with its NumericId, has that member too. A record of a list has it only when the parameter `fields` names `custom_fields`. The member is a list with one entry per custom field that has a value in the record. It is an empty list for a record without such a value. The entries have the form that custom-fields describes.
 - ApiUpdate with the member `custom_fields` sets these custom values, and the answer has them as entries. For a users field FakeAha accepts the id or the e-mail address of a user of the fixture account.
-- A test can tell FakeAha to leave the member `custom_fields` out of every record of a list.
+- ApiUpdate of a feature or of an epic with the member `watchers` replaces the watchers of the record. The value is a list. An entry that is the id of a user of the fixture account makes that user a watcher. The id can be a JSON string or a JSON number. The watchers are in the order of the list. FakeAha ignores every other entry and still answers with the status 200, as Aha! does for an e-mail address. An empty list removes all watchers. The answer has no member `watchers`.
+- ApiUpdate of a feature with the member `epic` puts the feature into that epic. When no epic of the fixture account has the value as its id, the answer has the status 400 and the body `{"error":"Unable to find epic for: \"<value>\""}`. ApiUpdate of an epic with the member `release` moves the epic to that release, and the features of the epic stay in their releases. When no release has the value as its id, the answer has the status 400 and the body `{"error":"Unable to find release for: \"<value>\""}`. `<value>` is the value as the request has it.
+- A test can tell FakeAha to leave the member `custom_fields`, or the member `watchers`, out of every record of a list.
 - A test can tell FakeAha to answer a route with a given status and header a given number of times, or to give no answer. The value of such a header can be a time: the UTC Unix time of the answer plus a number of seconds. A test can also give FakeAha the body of an answer.
 - FakeAha records every CONNECT request with its host, its port and its headers. A test can tell FakeAha to refuse CONNECT: that is a proxy that does not open the tunnel.
 - FakeAha records every call with its method, address, headers, parameters and body, and with the time when it arrived. A test can then check which requests a statement caused, which credential they had, and that a failed statement caused no write request.
@@ -530,7 +552,9 @@ Products of the fixture account:
 
 Users: the current user is Test User, e-mail test.user@example.com, id
 7000000000000000900. A second user is Second User, e-mail
-second.user@example.com, id 7000000000000000901.
+second.user@example.com, id 7000000000000000901. ApiList on /users
+returns these two users, in this order. FakeAha writes the id of a user
+as a JSON string.
 
 Workflows of DEMO. The list of workflows of the product has these five
 workflows, in this order. The record of the product names each of them in
@@ -576,13 +600,21 @@ features have the updated_at `2026-02-03T23:30:00.000Z`.
 DEMO-3 has the tags live and dashboard, in this order, and DEMO-4 has
 the tag live. No other feature of the fixture account has tags.
 
+Second User created DEMO-2. Test User created the other five features of
+DEMO and the epic DEMO-E-1. The API record of each of them names that
+user in the object `created_by_user`.
+
+Watchers. DEMO-1 has the watchers Test User and Second User, in this
+order. DEMO-3 has the watcher Second User. The epic DEMO-E-1 has the
+watcher Test User. No other record of the fixture account has a watcher.
+
 Other records of the fixture account:
 
 - The initiative DEMO-S-1 "Live coverage" with the status "In progress".
 - The goal DEMO-G-1 "Grow the audience" with the success metric "Monthly viewers". Its API record has the status "On track" in `success_metric.workflow_status` and no member `workflow_status` of its own.
 - The goal OTHER-G-1 "Other goal" with the success metric "Not defined yet".
 - The requirement DEMO-1-1 "Column selection" of the feature DEMO-1.
-- The epic DEMO-E-1 "Race day" with the status "In design", in the release DEMO-R-3. Its API record names the release in the member `release`, an object with `id`, `reference_num` and `name`. It has no member `release_reference_num` and no member `color`.
+- The epic DEMO-E-1 "Race day" with the status "In design", in the release DEMO-R-3. Its API record names the release in the member `release`, an object with `id`, `reference_num` and `name`. It has no member `release_reference_num` and no member `color`. The epic is assigned to no user.
 - One comment on DEMO-3 with the id 7000000000000000701, the body "Verified with the provider." and the user Test User.
 
 OTHER has no releases and no features. No feature of the fixture account
@@ -713,7 +745,7 @@ STEPS:
 1. If the call has a parameter other than `statement` → bad_args, message A02.
 2. If `statement` is absent, is not text, or is empty after trimming → bad_args, message A03.
 3. Run resolve-statement with the kinds insert, update and delete allowed; on failure → the error of resolve-statement.
-4. Run insert-statement, update-statement or delete-statement, according to the kind of the statement, with dry_run; on failure → the error of that behavior.
+4. Run insert-statement, update-statement or delete-statement, according to the kind of the statement, with dry_run; on failure → the error of that behavior. A statement of the entity watchers is run by watcher-statement in their place.
 5. Build the result object from the WriteResult: `id`, when it has a value, then each entry of `values` in its order, then `message`.
 6. Return the result object as JSON text, as the tool `query` does.
 
@@ -731,7 +763,7 @@ without an error:
 | `<subdomain>` | The subdomain of the Account |
 | `<op>` | `insert`, `update` or `delete`. `none` when resolve-statement did not accept the statement |
 | `<entity>` | The entity name of the statement. `none` when resolve-statement did not accept the statement |
-| `<id>` | The id of the record that was created, or the id that the statement gives, in capital letters, when it has the form of a RecordId. `none` in every other case |
+| `<id>` | The id of the record that was created, or the id that the statement gives, in capital letters, when it has the form of a RecordId. For the entity watchers it is the parent that the statement gives, in the same way. `none` in every other case |
 | `<result>` | `ok`, or the ErrorKind of the error |
 
 The line has no value of a field, no text of the statement and no
@@ -744,7 +776,7 @@ POSTCONDITIONS:
 
 ERRORS:
 - bad_args: unknown parameter (A02); missing or empty statement (A03)
-- every error of resolve-statement, insert-statement, update-statement and delete-statement, passed on unchanged
+- every error of resolve-statement, insert-statement, update-statement, delete-statement and watcher-statement, passed on unchanged
 
 ## BEHAVIOR: tool-registration
 Constraint: required
@@ -792,7 +824,7 @@ In name and description: SELECT id, name FROM features WHERE release = '{KEY}-R-
 Search in all products: SELECT id, name FROM features WHERE name MATCH 'word'
 SELECT fields FROM entity [JOIN entity ON a.field = b.field] [WHERE field = 'value' [AND ...]] [GROUP BY field [HAVING COUNT(*) > 1]] [ORDER BY field [DESC]] [LIMIT n]
 DESCRIBE entity
-Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, users, statuses, me.
+Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, watchers, users, statuses, me.
 id is the reference number of a record, for example '{KEY}-23'.
 Filter by parent: product = '{KEY}', release = '{KEY}-R-3', feature = '{KEY}-23', initiative = '{KEY}-S-1'.
 Two entities: SELECT f.name, r.name FROM features f JOIN releases r ON f.release = r.id WHERE f.product = '{KEY}'
@@ -816,6 +848,7 @@ INSERT INTO entity (parent, field, ...) VALUES ('parent id', 'value', ...)
 UPDATE entity SET field = 'value', ... WHERE id = 'id'
 DELETE FROM entity WHERE id = 'id'
 parent is the record the new one belongs to: a release for features and epics, a product for releases, initiatives, goals and ideas, a feature for requirements, any record for comments.
+Watchers of a feature or an epic change one user at a time: INSERT INTO watchers (parent, user) VALUES ('{KEY}-23', 'me') adds one, and DELETE FROM watchers WHERE parent = '{KEY}-23' AND user = 'me' removes one. user is 'me' or an e-mail address.
 Text and apostrophes as in query. DESCRIBE entity in query lists the field names.
 Examples:
 INSERT INTO features (parent, name) VALUES ('{KEY}-R-3', 'Export to CSV')
@@ -896,8 +929,8 @@ STEPS:
 Dry run. With `dry-run=true` the tool `execute` checks the statement
 completely: the form, the names, the id, the guards and the values. It
 sends read requests for these checks and no write request. The result says
-what the statement would do (see insert-statement, update-statement and
-delete-statement).
+what the statement would do (see insert-statement, update-statement,
+delete-statement and watcher-statement).
 
 POSTCONDITIONS:
 - standard output has exactly the text that the MCP tool returns for the same statement and the same Account, and one line break
@@ -1143,8 +1176,9 @@ PRECONDITIONS:
 
 STEPS:
 1. Subqueries. Take each InQuery of the WHERE condition and of the HAVING condition, in the order of the statement. Run this BEHAVIOR for its subquery; on failure → the error of the subquery, with `in the subquery: ` before its message. In that run build-rows cuts the rows only at the LIMIT of the subquery: default_limit and max_limit do not apply. Then put an InList in the place of the InQuery. Its values are the values that the rows of the subquery have under their one label, in the order of the rows. A value is in the list once, and a row without a value adds nothing. The notes of the subquery are not part of the result. A subquery uses the lookups of the statement. The product list, the custom field definitions and the current user are read at most once for the statement and all its subqueries.
+   a. A subquery without values. This step applies when an InList that step 1 made has no value and is a conjunct of the WHERE condition. Such a list is true for no record (evaluate-condition, step 3), so no record satisfies the condition, and no request for the records of the statement is sent. The steps 4 to 7 and step 10 do not apply. Step 8 runs build-rows without a record, without a total and with count_only false. The scope of the result is the scope that the run of the subquery returned. With several such lists it is the scope of the first one in the order of the statement. Add note H10.
 2. Replace a Star item by fields. They are catalog fields. Custom fields come to a Star item only in step 8 a, for one record that the statement selects by its id field.
-   a. Without a join, when the WHERE condition has a conjunct that compares the id field of the entity with `=`: all fields of the entity.
+   a. Without a join, when the WHERE condition has a conjunct that compares the id field of the entity with `=`: all fields of the entity, except a field that the catalog keeps out of `*`. The field `watchers` is such a field: a statement names it to read it.
    b. Without a join in every other case: the default fields of the entity, followed by the other fields that the statement selects by name. Add note H01. Here a custom field is in the result only when the statement names it.
    c. With a join: a Star item stands for the default fields of the first side, followed by the default fields of the second side. A SideStar item stands for the default fields of its side. The label of such a field is the qualifier of its side, a period and the name of the field: `f.id`. Add note H01 for each side that got fields in this way, the first side first.
    d. After the replacement, a field item that has the label and the field of an earlier item is left out, as resolve-statement says for two equal items: `SELECT *, name` shows `name` once.
@@ -1175,9 +1209,11 @@ POSTCONDITIONS:
 - only ApiList and ApiGet were called
 - with a join, every row comes from one record of each entity, and the reference of the one record is the id of the other
 - a subquery is run before the first request for the records of the statement around it
+- when a subquery in a conjunct of the WHERE condition gives no value, no request for the records of the statement around it was sent
+- a field that the catalog keeps out of `*` is in a row only when the statement names it
 
 ERRORS:
-- every error of plan-fetch (scope, bad_product, wrong_kind, not_found, not_authorized, rate_limited, network, api_error), passed on unchanged; a list that comes without the custom fields of the statement is one of them (X05)
+- every error of plan-fetch (scope, bad_product, wrong_kind, not_found, not_authorized, rate_limited, network, api_error), passed on unchanged; a list that comes without the custom fields or without the watchers of the statement is one of them (X05, X06)
 - rate_limited, network, api_error: X01, X02, X03, from custom-fields for the star custom fields
 - not_authorized, rate_limited, network, api_error: X04, X01, X02, X03, from the reading of a product for its star custom fields
 - every error of join-records, passed on unchanged
@@ -1224,6 +1260,7 @@ The text of `type`:
 | string, text, number, boolean | The name of the type |
 | key | `product key` |
 | user | `user (e-mail address)`; for a field that is read as a name, `user (name)` |
+| users | `users (e-mail addresses), separated by commas` |
 | status | `status name` |
 | date | `date (YYYY-MM-DD)` |
 | datetime | `timestamp` |
@@ -1240,6 +1277,11 @@ The texts of `change_with_execute`:
 `<what>` is `a product key` when the parent is a product, and `the id of
 the commented record` for comments. For another record kind it is `the id
 of a release`, with that kind and with `an` before a vowel.
+
+Watchers have their own two texts, because a watcher has no id. The text
+of create is `INSERT INTO watchers (parent, user) VALUES (...): parent is
+the id of a feature or of an epic`. The text of delete is `DELETE FROM
+watchers WHERE parent = '...' AND user = '...'`.
 
 POSTCONDITIONS:
 - the names in `fields` are exactly the catalog fields that read-statement delivers for the entity
@@ -1267,6 +1309,7 @@ result: WriteResult | AqlError
 
 PRECONDITIONS:
 - the statement comes from resolve-statement: the entity allows create and every field in it is a writable catalog field of the entity; resolve-statement refuses a custom field in INSERT
+- the entity is not watchers: watcher-statement runs such a statement
 
 STEPS:
 1. If the statement gives no parent → bad_value, message W18.
@@ -1316,7 +1359,7 @@ PRECONDITIONS:
 STEPS:
 1. The id must be a RecordId that the entity accepts. For comments: a NumericId. For every other entity: a ReferenceNumber of the entity's kind or a NumericId. A ReferenceNumber of another kind → wrong_kind, message K02. Any other value → wrong_kind, message K04. A ReferenceNumber is used in capital letters from here on.
 2. Call ApiGet on the id route of the entity. NotFound → not_found, message W20. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Rejected → api_error, message X03.
-   MECHANISM: the record is read with one request by its id. The statement never lists records to find the record to change.
+   MECHANISM: the record is read with one request by its id. The statement never lists records to find the record to change. When a guard names the field `watchers`, the watchers of the record are read with a second request, as plan-fetch, step 3 h, says. A failure of that request is answered as this step says.
 3. Run convert-record for the record, with the custom fields that the statement uses.
 4. For each guard, in the order of the statement: run evaluate-condition for it on the record. A guard is a comparison with the operator "=", or the test for no value that resolve-statement reads from `field = ''`. The first guard that is not true → guard_failed, message W29.
 5. Run check-write-values for the assigned fields with the product of the record; on failure → the error of check-write-values.
@@ -1356,10 +1399,11 @@ result: WriteResult | AqlError
 
 PRECONDITIONS:
 - the statement comes from resolve-statement: the entity allows delete and every guard field is a field or a custom field of the entity
+- the entity is not watchers: watcher-statement runs such a statement
 
 STEPS:
 1. Check the id as in update-statement, step 1 → wrong_kind, message K02 or K04.
-2. Call ApiGet on the id route of the entity. NotFound → not_found, message W20. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Rejected → api_error, message X03.
+2. Call ApiGet on the id route of the entity. NotFound → not_found, message W20. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Rejected → api_error, message X03. A guard on the field `watchers` needs the second reading of update-statement, step 2.
 3. Run convert-record for the record, with the custom fields that the guards use.
 4. Check the guards as in update-statement, step 4 → guard_failed, message W29.
 5. If dry_run: return a WriteResult with the id and the message "would delete <singular> <id>". No write request is sent.
@@ -1376,6 +1420,81 @@ ERRORS:
 - not_found: W20
 - guard_failed: W29
 - not_authorized, rate_limited, network, api_error: X04, X01, X02, X03, W30
+
+## BEHAVIOR/INTERNAL: watcher-statement
+Constraint: required
+
+Adds one user to the watchers of a feature or of an epic, or removes one.
+Aha! has no request for one watcher. An update of the record sets all its
+watchers at once: the users of the request are the watchers afterwards,
+and every other watcher is removed. This BEHAVIOR therefore reads the
+watchers of the record, changes that list by one user, sends the complete
+list and reads the watchers again.
+
+Another client can change the watchers between the first reading and the
+update. That change is then lost, because Aha! offers no request that
+prevents it. The second reading shows the watchers as they are after the
+statement.
+
+INPUTS:
+```
+statement: InsertStatement | DeleteStatement   // of the entity watchers
+dry_run:   Boolean       // true only in manual mode with dry-run=true
+```
+
+OUTPUTS:
+```
+result: WriteResult | AqlError
+```
+
+PRECONDITIONS:
+- the statement comes from resolve-statement, and its entity is watchers. An InsertStatement has no field other than `user`. A DeleteStatement has the parent as its id and the guard `user` as its one guard
+
+STEPS:
+1. The parent. An InsertStatement without a parent → bad_value, message W18. The parent must be a ReferenceNumber of the kind feature or epic; any other value → wrong_kind, message K09. It is used in capital letters from here on. `<kind>` is its kind. The id route and the update route are those of the catalog entry of that kind.
+2. The user. An InsertStatement without the field `user` → bad_value, message W19. The value must be Text; any other value → bad_value, message W28. White space around the text is removed. Empty text → bad_value: message W19 for an InsertStatement, and message W23 for a DeleteStatement. The text has one of three forms, and any other text → bad_value, message W23.
+   a. `me`, `myself` or `current_user` in any case: the current user. Read it with ApiGet on /me. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Any other failure → api_error, message X03. The user of the statement has the NumericId and the e-mail address of the current user.
+   b. A NumericId: the user of the statement has that id.
+   c. An e-mail address: the user of the statement has that address.
+3. Read the watchers of the parent: ApiGet on its id route with fields = `watchers`. NotFound → not_found, message W25 for the kind and the parent. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Rejected → api_error, message X03. An answer without the list of the watchers is Rejected (see INTERFACES).
+   MECHANISM: the list that step 8 sends is built from this answer and from nothing else. The server sends no list of watchers when this reading has failed.
+4. Look for the user of the statement among these watchers. A watcher is that user when its `id` has the digits of the NumericId (forms a and b), or when its `email` equals the address (form c). Two addresses are compared in the comparison form of evaluate-condition, so case does not count.
+5. `<user>` is the text for the user in results and in messages. It is the e-mail address of the user as Aha! writes it, when an answer of this statement has it. Such an answer is the answer of /me, a watcher of step 3 or of step 9, or the user list of step 6 b. Without such an answer it is the text of the statement, which is an address or a NumericId.
+6. An InsertStatement.
+   a. The user is a watcher already: no further request is sent, with and without dry_run. Return a WriteResult whose `values` are `parent`, `user` and `watchers`, as step 11 says, with the watchers of step 3. Its message is "<user> already watches <kind> <parent>. Nothing was changed."
+   b. The NumericId of the new watcher. The forms a and b have it. For form c read the users of the account with ApiList on /users, with per_page = PageSize and fields = `id,email`. Read page by page, and stop with the page that has a user with the address. When page 1 reports more than max_pages pages → scope, message C02. When no user has the address → bad_value, message W23. A request of this step that fails in another way: NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Any other failure → api_error, message X03.
+   c. If dry_run: return a WriteResult whose `values` are `parent` and `user`, and whose message is "would add <user> to the watchers of <kind> <parent>". No write request is sent.
+   d. The new list has the watchers of step 3, in their order, and then the new watcher.
+7. A DeleteStatement.
+   a. The user is not a watcher → not_found, message W37. No further request is sent.
+   b. If dry_run: return a WriteResult whose `values` are `parent` and `user`, and whose message is "would remove <user> from the watchers of <kind> <parent>". No write request is sent.
+   c. The new list has the watchers of step 3 without that user, in their order. It can be empty.
+8. Send the new list: ApiUpdate on the update route of the parent. The body is a JSON object with one member, and the name of that member is the kind of the parent. Its value is a JSON object with the one member `watchers`. That member is a JSON list with the id of each user of the new list. Each id is a JSON string with the digits of the id. NotFound → not_found, message W25. NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Any other failure → api_error, message W30.
+   MECHANISM: the request names every watcher that the record keeps, by the id of the user. Aha! takes ids only. It answers an e-mail address in this list with the status 200 and does not make that user a watcher (see PRECONDITIONS).
+9. Read the watchers again, as in step 3. A failure of this request is answered as step 3 says. For Unreachable, message X02 has its write hint, because the update was sent.
+10. Compare the watchers of step 9 with the statement, as step 4 compares. After an InsertStatement the user must be among them, and after a DeleteStatement the user must not be among them. Otherwise → api_error, message W36.
+11. Return the WriteResult. `id` has no value. `values` are `parent`, `user` and `watchers`, in this order. `parent` is the parent, and `user` is `<user>`. `watchers` has the watchers of step 9 as the field `watchers` shows them: their e-mail addresses in their order, joined by a comma and a space (convert-record, step 2 e). For a record without a watcher it is null. The message is "<user> added to the watchers of <kind> <parent>" for an InsertStatement and "<user> removed from the watchers of <kind> <parent>" for a DeleteStatement.
+
+For the statement `INSERT INTO watchers (parent, user) VALUES ('DEMO-3',
+'me')` on the fixture account, the body of step 8 is
+`{"feature":{"watchers":["7000000000000000901","7000000000000000900"]}}`.
+For `DELETE FROM watchers WHERE parent = 'DEMO-3' AND user =
+'second.user@example.com'` it is `{"feature":{"watchers":[]}}`.
+
+POSTCONDITIONS:
+- the list of step 8 has every watcher of step 3, except the user that a DeleteStatement removes; the only other user in it is the user that an InsertStatement adds
+- at most one ApiUpdate call was made, and no ApiCreate call and no ApiDelete call
+- when an error is returned from steps 1 to 7, no ApiUpdate call was made
+- with dry_run true no ApiUpdate call was made
+- a result that says that nothing was changed comes without an ApiUpdate call
+
+ERRORS:
+- bad_value: parent missing (W18); user missing (W19); a user that is not text (W28); a text that names no user, or an e-mail address that no user of the account has (W23)
+- wrong_kind: a parent that is not a feature and not an epic (K09)
+- not_found: the parent does not exist (W25); the user does not watch the record (W37)
+- scope: an account with more users than the server reads for an e-mail address (C02)
+- not_authorized, rate_limited, network, api_error: X04, X01, X02, X03, W30
+- api_error: after the update the watchers are not as the statement asked (W36)
 
 ## BEHAVIOR/INTERNAL: resolve-statement
 Constraint: required
@@ -1450,6 +1569,7 @@ The conditions:
 - In an IN list, NULL and empty text stand for a field without a value (see evaluate-condition, step 3).
 - The value of a comparison with `=`, `!=`, `<`, `<=`, `>` or `>=`, and each value of an IN list, must fit the type of its field, as the table of values in a condition says (below). A custom field has the field type of its kind (see custom-fields). A value that does not fit → bad_value, message V01. `<`, `<=`, `>` or `>=` on a field of the type boolean → bad_value, message V02. The check needs no record, and it is made before the first request for records. CONTAINS, LIKE and MATCH take any text.
 - IN with a subquery. The subquery is a read statement of its own, and the rules for a read statement apply to it. A qualifier of the statement around it means nothing in it. read-statement runs the subquery first and puts its values in its place.
+- An error that resolve-names or one of the rules for a read statement gives for a word, a label or a value of a subquery has `in the subquery: ` before its message. The errors of the run of a subquery have the same text (read-statement, step 1). An error of RefuseAt gets no such text: libaql writes its message, and that message names the place in the statement.
 
 MATCH:
 
@@ -1495,13 +1615,15 @@ Rules for a write statement:
 
 - The entity goes through resolve-names. An unknown entity → bad_name, message W12. An entity without any operation → bad_name, message W13. An entity that does not have the operation of the statement → bad_name, message W14.
 - libaql gives an INSERT with one row of values and with one value for each column. No value of a write statement is NULL.
-- A column of INSERT is the parent when it is `parent`, the name of the parent kind of the entity, or another name of the parent field of the entity. The parent given twice with different values → syntax, message W09.
+- A column of INSERT is the parent when it is `parent`, the name of the parent kind of the entity, or another name of the parent field of the entity. The parent given twice with different values → syntax, message W09. The two values are compared without regard to case: `demo-r-3` and `DEMO-R-3` are one value.
 - A write statement sets each field once, whatever the spelling: `title` is `name`, and in an UPDATE of a feature `parent` is `release`. A column of INSERT or an assigned field of UPDATE that names the field of an earlier column or assignment → syntax, message W33. A custom field counts in the same way. The parent of INSERT has the rule of W09 instead: the parent given twice with one value is one parent. A guard may name a field that the statement assigns.
 - A column or an assigned field that is the id field of the entity → bad_name, message W15. A column or an assigned field that is unknown or not writable → bad_name, message W16. An assigned field of UPDATE that is writable in INSERT only → bad_name, message W16.
+- The field `watchers` of features and of epics is the exception to the rule of W16. As a column or as an assigned field → bad_name, message W35. No statement sets the watchers of a record as a whole: a statement on the entity watchers adds or removes one user (see watcher-statement).
 - An assigned field of UPDATE can be a custom field of the entity. A column or an assigned field that is a custom field of a kind that cannot be set → bad_name, message W16. Every other custom field as a column of INSERT → bad_name, message W31: a custom field is set with UPDATE only.
 - libaql gives the WHERE clause of UPDATE and DELETE as guards. Each guard is one `field = value`, and the guards are joined with AND.
-- The first guard must name the id field of the entity. The id field may have any spelling that resolve-names accepts. Any other first guard → the error of RefuseWithoutId of libaql. The value of this guard is the id of the record, and it must be a text or a number. With TRUE or FALSE the statement is refused at the Word of the guard, with text F05.
+- The first guard must name the id field of the entity. The id field may have any spelling that resolve-names accepts. Any other first guard → the error of RefuseWithoutId of libaql. The value of this guard is the id of the record, and it must be a text or a number. With TRUE or FALSE the statement is refused at the Word of the guard, with text F05. This rule and the rule for further guards are not for a DELETE on watchers.
 - The field of each further guard must be a field of the entity; otherwise → bad_name, message W17. A custom field of the entity is a field of the entity here. The value of a guard must fit the type of its field, as the table of values in a condition says; otherwise → bad_value, message V01. A guard `field = ''` is read as `field IS NULL`: it is true when the field has no value.
+- A DELETE on watchers. A watcher has no id: the watched record and the user name it. The statement must have exactly two guards, one for the field `parent` and one for the field `user`, in either order and in any spelling that resolve-names accepts. Every other set of guards → syntax, message W34. This is also the answer when a guard names a word that is no field of watchers. The value of the guard `parent` is the id of the DeleteStatement, and the guard `user` is its one guard. The value of `user` is taken as the statement writes it. In this statement `user = ''` is no test for a field without a value, and watcher-statement answers it.
 
 POSTCONDITIONS:
 - the returned statement has canonical entity and field names only
@@ -1510,8 +1632,8 @@ POSTCONDITIONS:
 - a statement that is read without an error causes no request for the ExampleKey
 
 ERRORS:
-- syntax: S05 and S06; every error of ParseStatement, of RefuseAt and of RefuseWithoutId of libaql; S15, S16, W09 and W33
-- bad_name: W12 to W17 and W31; N08 to N10; and N01 to N07 from resolve-names
+- syntax: S05 and S06; every error of ParseStatement, of RefuseAt and of RefuseWithoutId of libaql; S15, S16, W09, W33 and W34
+- bad_name: W12 to W17, W31 and W35; N08 to N10; and N01 to N07 from resolve-names
 - bad_value: a value in a condition or in a guard that does not fit the type of its field (V01), and an ordering operator on a boolean field (V02)
 - rate_limited, network, api_error: X01, X02, X03, when resolve-names needs the custom field definitions and they cannot be read
 
@@ -1538,7 +1660,7 @@ PRECONDITIONS:
 - none
 
 STEPS:
-1. Take every entity name, field name, type, API source, request member, route, parent, operation, record type for custom fields, about text and example from the entries below. resolve-names, describe-statement, custom-fields, plan-fetch, convert-record, check-write-values, write-request and error-messages use the catalog and no second list.
+1. Take every entity name, field name, type, API source, request member, route, parent, operation, record type for custom fields, about text and example from the entries below. resolve-names, describe-statement, custom-fields, plan-fetch, convert-record, check-write-values, write-request, watcher-statement and error-messages use the catalog and no second list.
 2. Use the order of the entries below wherever entities are listed, and the order of the field tables wherever fields are listed: in DESCRIBE results, in tool descriptions and in messages.
 3. Replace {KEY} in about texts and examples by the ExampleKey.
 4. Add an entity by adding an entry. No step of plan-fetch, convert-record or the write statements is written for one entity only, except where an entry below says so.
@@ -1546,7 +1668,10 @@ STEPS:
 The entries give the API source of a field as the member of the API record
 that has the value. `a.b` is member `b` of member `a`. Every field without
 the note "heavy" is requested from a list; a heavy field is requested only
-when the statement uses it (see plan-fetch).
+when the statement uses it (see plan-fetch). A field with the note "not
+part of `*`" is in a result only when the statement names it. This is
+also true for a record that is read by its id (see read-statement, step
+2 a).
 
 The column Writable has `yes`, `no` or `INSERT only`. A field with `INSERT
 only` can be set when the record is created. An UPDATE cannot set it.
@@ -1566,6 +1691,7 @@ precedence.
 | created | created_at |
 | updated | updated_at |
 | assignee, assigned_to_user, assigned_user, owner, assigned | assigned_to |
+| creator, created_by_user | created_by |
 
 ### Request members of written fields
 
@@ -1666,8 +1792,10 @@ exceptions are:
 | status | status | workflow_status.name | yes | |
 | release | reference: release | release_reference_num | yes | |
 | initiative | reference: initiative | initiative_reference_num | yes | |
-| epic | reference: epic | epic_reference_num | no | |
+| epic | reference: epic | epic_reference_num | yes | |
 | assigned_to | user | assigned_to_user.email | yes | |
+| created_by | user | created_by_user.email | no | heavy. The user who created the record |
+| watchers | users | watchers | no | heavy; not part of `*`. The e-mail addresses of the watchers, in the order of the API record. Changed with the entity watchers |
 | product | key | product_id | no | |
 | start_date | date | start_date | yes | |
 | due_date | date | due_date | yes | |
@@ -1703,9 +1831,11 @@ exceptions are:
 | id | string | reference_num | no | |
 | name | string | name | yes | |
 | status | status | workflow_status.name | yes | |
-| release | reference: release | release.reference_num | no | The API record of an epic has its release as an object |
+| release | reference: release | release.reference_num | yes | The API record of an epic has its release as an object. An UPDATE moves the epic to the release; the features of the epic stay in their releases |
 | initiative | reference: initiative | initiative_reference_num | yes | |
-| assigned_to | user | assigned_to_user.email | no | |
+| assigned_to | user | assigned_to_user.email | yes | |
+| created_by | user | created_by_user.email | no | heavy. The user who created the record |
+| watchers | users | watchers | no | heavy; not part of `*`. The e-mail addresses of the watchers, in the order of the API record. Changed with the entity watchers |
 | product | key | product_id | no | |
 | start_date | date | start_date | yes | |
 | due_date | date | due_date | yes | |
@@ -1878,6 +2008,36 @@ exceptions are:
 | parent | string | commentable.url | no | The last part of that address, which is the id of the commented record. When the API record has no value: the parent of the statement |
 | created_at | datetime | created_at | no | |
 | url | string | url | no | |
+
+### ENTITY: watchers
+
+| Property | Value |
+|---|---|
+| Singular | watcher |
+| Other names | none |
+| Kind | none |
+| About | The users who watch a feature or an epic. parent is the id of the watched record. |
+| Default fields | user, name |
+| Other field names | feature, feature_id, epic, epic_id, record, record_id, parent_id mean parent. watcher, email, mail, e_mail mean user |
+| Read routes, in order | parent: the id route of the parent with fields = `watchers`, chosen by the kind of the value: GET /features/{parent} or GET /epics/{parent}. The records are the objects of the member `watchers` of the answer |
+| Account-wide list | none |
+| Parent filters | parent |
+| Custom fields | none |
+| Create | PUT on the update route of the parent, with all its watchers (see watcher-statement). Parent: a feature or an epic |
+| Update | not offered |
+| Delete | PUT on the update route of the parent, with the watchers that stay (see watcher-statement) |
+| Example | SELECT user, name FROM watchers WHERE parent = '{KEY}-23' |
+
+| Field | Type | API source | Writable | Notes |
+|---|---|---|---|---|
+| parent | string | none | no | The id of the watched record: the parent of the statement |
+| user | user | email | INSERT only | Conditions also accept the name and the NumericId |
+| name | string | name | no | |
+
+A watcher has no id field. A statement names a watcher by its parent and
+its user. The fields of this entity are read from the objects of the
+member `watchers`, which the field `watchers` of features and of epics
+shows as one text.
 
 ### ENTITY: users
 
@@ -2252,6 +2412,8 @@ STEPS:
    d. Any other field: the value must be a ReferenceNumber of the kind of the field, or a NumericId. Any other value → wrong_kind, with the message that step 4 gives. Read the list of the route. Scope: "<field> <VALUE>".
    e. A list route that answers NotFound → not_found, message K07.
    f. A ReferenceNumber is sent in capital letters. A product is sent as its NumericId, never as the key that the statement writes.
+   g. Field `parent` of watchers, in place of step d. The value must be a ReferenceNumber of the kind feature or epic; any other value → wrong_kind, message K09. Call ApiGet on the id route of that record with fields = `watchers`. NotFound → not_found, message K07. The records are the objects of the member `watchers` of the answer, in their order. Scope: "<kind> <VALUE>". The answer has all watchers of the record: step 8 does not apply, and `total` has no value. A watcher belongs to its parent. When step 5 reads several parents, it leaves out no watcher, also when one user watches two of them.
+   h. The watchers of a record that is read by its id. The answer of ApiGet without `fields` has no member `watchers` (see INTERFACES). This step applies when used_fields has the field `watchers` and step a found the record. Call ApiGet on the id route a second time, with fields = `watchers`, and put the member `watchers` of this answer into the API record. NotFound for the second call counts as NotFound for the first: there is no record.
 4. The message for a value of the wrong kind, for the field `id` and for a parent field. Take the first case that applies:
    a. the value is a ReferenceNumber of another kind, the field is `id`, and the entity has a read route for a field of that kind → message K01;
    b. the value is a ReferenceNumber of another kind → message K02;
@@ -2274,8 +2436,9 @@ STEPS:
    c. Too many pages. When page 1 reports more than max_pages pages, and neither a nor b ends the reading on page 1 → scope, message C02. No further page is requested.
    d. In every other case read the list to its last page. A side statement of join-records is always read in this way.
    e. Custom fields. When used_fields has a custom field, the parameter `fields` also names `custom_fields`. When page 1 then has records and none of them has the member `custom_fields` → api_error, message X05. No further page is requested. The server does not deliver such records with empty custom fields, and it does not read them one by one.
+   f. Watchers. When used_fields has the field `watchers`, the parameter `fields` names `watchers`, as it names every heavy field that is used. When page 1 then has records and none of them has the member `watchers` → api_error, message X06. No further page is requested. A record without watchers has the member with an empty list. Records without the member therefore do not say who watches them, and the server does not show them as records without watchers.
    MECHANISM: every list request has the parameter `fields`. It has the API sources of all fields of the entity that are not heavy, and of the heavy fields among used_fields. Of a source with a dot it has the part before the dot (see INTERFACES). It has `custom_fields` only when used_fields has a custom field. One request per page delivers complete records. No request is sent per record of a list.
-9. Lookups for the evaluation. When the WHERE condition or the HAVING condition compares a field of the type user with `me`, `myself` or `current_user`, read the current user with one ApiGet on /me. For a custom field of the kind users, one part of a value with commas that is such a word counts in the same way (evaluate-condition, step 11 c). When it compares a field of the type key outside the applied conjuncts, take the product list as resolve-product does. Each lookup is read at most once per statement.
+9. Lookups for the evaluation. When the WHERE condition or the HAVING condition compares a field of the type user or users with `me`, `myself` or `current_user`, read the current user with one ApiGet on /me. For the field `watchers` and for a custom field of the kind users, one part of a value with commas that is such a word counts in the same way (evaluate-condition, step 11 c). When it compares a field of the type key outside the applied conjuncts, take the product list as resolve-product does. Each lookup is read at most once per statement.
 10. A request of the steps 1 to 9 that fails in another way than the steps say: NotAuthorized → not_authorized, message X04. RateLimited → rate_limited, message X01. Unreachable → network, message X02. Any other failure → api_error, message X03. No partial result is returned.
 
 POSTCONDITIONS:
@@ -2285,14 +2448,15 @@ POSTCONDITIONS:
 - the number of requests does not grow with the number of records in a page
 - at most max_pages pages of one list were requested
 - a list request names `custom_fields` only when the statement uses a custom field
+- a request asks for the member `watchers` only when the statement uses the field `watchers`, or when it reads the entity watchers
 
 ERRORS:
 - scope: an entity that needs a product or a parent in the WHERE condition (C01); too many pages (C02)
 - bad_product: P01, from resolve-product
-- wrong_kind: P02 to P04 from resolve-product; K01 to K06 and K08
+- wrong_kind: P02 to P04 from resolve-product; K01 to K06, K08 and K09
 - not_found: a parent that does not exist (K07)
 - not_authorized, rate_limited, network, api_error: X04, X01, X02, X03
-- api_error: a list that comes without the custom fields that the request asked for (X05)
+- api_error: a list that comes without the custom fields or without the watchers that the request asked for (X05, X06)
 
 ## BEHAVIOR/INTERNAL: join-records
 Constraint: required
@@ -2373,24 +2537,27 @@ PRECONDITIONS:
 
 STEPS:
 1. For every field of the entity, take the value from the API source of the catalog. A member that is absent, and a source `a.b` whose member `a` is absent, give null.
-2. Convert by the type of the field.
+2. Convert by the type of the field. A member whose value is empty text is taken as an absent member, for every type. The field then has null, or the value that the catalog gives for a record without a value.
    a. text: when the value is a JSON object, take its member `body` (see INTERFACES). Turn HTML into plain text. The end of a paragraph, of a list item, of a heading, of a block and of a table row, and a line break tag, become a line break. Every other tag is removed. Character references are replaced by their characters. Several spaces in a row become one space. Empty lines and surrounding white space are removed. Empty text gives null.
    b. date: the first 10 characters of the value.
    c. boolean: true or false. An absent value gives null, except where the catalog says false.
    d. key: for the field `product`, the known product; without it, the key of the product whose NumericId the source has. The product list is taken for this at most once per statement, and only when the statement uses the field.
-   e. every other type: the value as the API has it.
-3. Apply the notes of the catalog entry. The tags of a feature are joined by a comma and a space, and a feature without tags has null. A requirement without a feature in the API record takes the known parent, and so does a comment without a commented record.
+   e. users: the value is a list of objects, one per user. Take the member `email` of each object, in the order of the list, and join these addresses by a comma and a space. An object without `email` gives its `name`, and without both its `id`, so that no user of the list is left out. An empty list and an absent member give null.
+   f. every other type: the value as the API has it.
+3. Apply the notes of the catalog entry. The tags of a feature are joined by a comma and a space, and a feature without tags has null. A requirement without a feature in the API record takes the known parent, and so does a comment without a commented record. The parent of a watcher is the known parent, in capital letters.
 4. Custom fields. For every custom field of the input, take its entry from the member `custom_fields` of the API record. Convert the `value` of the entry by the kind of the field, as the table of custom values in custom-fields says. A record without the entry has null in the field.
 5. Collect the other spellings of a value. Conditions accept them; no result shows them.
    - `id`: the NumericId of the record. For products, `key`: the NumericId of the product.
    - `product`: the NumericId of the product.
-   - `assigned_to`: the name and the NumericId of the user.
+   - `assigned_to` and `created_by`: the name and the NumericId of the user.
+   - `user` of watchers: the name and the NumericId of the user.
+   - `watchers`: the names of its users, joined by a comma and a space. The NumericIds of its users, joined in the same way, are a second spelling.
    - a field of the type reference: the NumericId and the name of the referenced record, where the API record has them.
    - `user` of comments: the e-mail address and the NumericId of the user.
    - `parent` of comments: the NumericId of the commented record.
    - `entity` of statuses: the singular of the entity and the part of the member name before `_workflow`.
    - a custom field of the kind users: the names of its users, joined by a comma and a space. The NumericIds of its users, joined in the same way, are a second spelling.
-   - a field with several values: each single value, as the API record lists it. These fields are `tags` of features, and a custom field of the kind tags, fixed_tags or users. For a users field the single values are the e-mail address, the name and the NumericId of each user. evaluate-condition, step 11, uses them.
+   - a field with several values: each single value, as the API record lists it. These fields are `tags` of features, the field `watchers`, and a custom field of the kind tags, fixed_tags or users. For `watchers` and for a users field the single values are the e-mail address, the name and the NumericId of each user. evaluate-condition, step 11, uses them.
 
 POSTCONDITIONS:
 - the record has every field of the entity and every custom field of the input, each with a value or null
@@ -2445,10 +2612,10 @@ STEPS:
 8. CONTAINS is true when the comparison form of the value is inside the comparison form of the field or of one of its other spellings. LIKE is true when the pattern covers the text from its first to its last character, where `%` stands for any text and `_` for one character. Both are false for a field without a value.
 9. `<`, `<=`, `>` and `>=` are false for a field without a value. A field of the type number is compared as a number. A field of the type date is compared by its day with the day of the value, as text. A field of the type datetime is compared with a DateText by its day in UTC, and with a timestamp as a point in time. A value of a datetime field that cannot be read as a timestamp is compared as text. Every other field is compared in the order of text that build-rows, step 4, gives: a run of digits counts as a number.
 10. Custom fields. A custom field has the field type that the table of kinds in custom-fields gives for its kind. The steps 1 to 9 and step 11 apply to it as to a catalog field of that type.
-11. A field with several values: `tags` of features, and a custom field of the kind tags, fixed_tags or users. convert-record gives each single value of such a field as another spelling.
+11. A field with several values: `tags` of features, the field `watchers`, and a custom field of the kind tags, fixed_tags or users. convert-record gives each single value of such a field as another spelling.
    a. `=` is therefore true when one value of the field equals the value of the statement. `tags = 'urgent'` is true for a feature with the tags urgent and customer.
    b. A value of the statement that has a comma is also read as several values: it is split as check-write-values, step 8, says. `=` is then true as well when the field has each of these values, in any order. The field can have more values. A value without any part after the split adds nothing.
-   c. For a users field, step 4 a applies to each value of the statement: `me` stands for the current user. A value is compared with the e-mail address, the name and the NumericId of each user of the field.
+   c. For the field `watchers` and for a users field, step 4 a applies to each value of the statement: `me` stands for the current user. A value is compared with the e-mail address, the name and the NumericId of each user of the field.
    d. `!=` is true when `=` is not true, and IN is true when `=` is true for one value of its list.
    e. The steps 2, 8 and 9 are not changed for such a field. The test for no value, CONTAINS, LIKE and the operators `<`, `<=`, `>` and `>=` work on the joined text, and CONTAINS also on the other spellings. GROUP BY, ORDER BY and DISTINCT use the joined text.
 12. A pair of a statement with a join (see join-records). The value of a field is its value in the record of its side. Its type and its other spellings come from that record too.
@@ -2637,8 +2804,8 @@ INPUTS:
 account:     Account
 method:      GET | POST | PUT | DELETE
 route:       string                 // from the catalog, with its parameters replaced
-parameters:  Map<string, string>    // the parameters of ApiList
-body:        JSON object or none    // from write-request
+parameters:  Map<string, string>    // the parameters of ApiList, and fields of ApiGet
+body:        JSON object or none    // from write-request or from watcher-statement
 environment: the variables HTTPS_PROXY, https_proxy, NO_PROXY, no_proxy,
              SSL_CERT_FILE and SSL_CERT_DIR
 ```
@@ -2728,7 +2895,7 @@ STEPS:
 2. Write a value of the statement, shown below as `'<value>'`, as a statement has to write it: in apostrophes, with every apostrophe of the value written twice. `<VALUE>` is the value in capital letters.
 3. Replace `<KEY>` by the ExampleKey. `<PRODUCT>` is the key of the product that the message is about.
 4. Take lists of entities and of fields from the catalog, in catalog order, joined by a comma and a space.
-5. Show at most MaxListed entries of a list of records, of product keys, of custom fields or of options. When there are more, end the list with `, and <n> more`.
+5. Show at most MaxListed entries of a list of records, of product keys, of custom fields, of options or of watchers. When there are more, end the list with `, and <n> more`.
 6. The message of an error is the complete tool result of `query` and of `execute` for that error. A note is part of the result of a read statement.
 7. Articles. Where a text below has the word `a` directly before `<kind>`, `<expected kind>` or `<singular>`, the message has `an` when the word that replaces the placeholder starts with a, e, i, o or u: `an epic`, `an idea`, `an initiative`.
 
@@ -2754,6 +2921,7 @@ Placeholders that several messages use:
 | `<writable custom list>` | The names of the custom list whose kind can be set |
 | `<custom hint>` | Empty when the custom list is empty. Otherwise: ` Custom fields of <entity>: <custom list>.` |
 | `<id field>` | The id field of the entity: `key` for products, `id` for every other entity |
+| `<watcher list>` | The watchers of a record as the field `watchers` shows them: their e-mail addresses in the order of the API record, joined by a comma and a space (convert-record, step 2 e); `none` when the record has no watcher |
 
 Messages of the tool calls:
 
@@ -2856,6 +3024,7 @@ Messages for names, scope, products and ids:
 | K06 | wrong_kind | `<field> = needs the id of the <field>, for example '<example id>', not its name. To find the id: SELECT id, name FROM <entity of field> WHERE product = '<KEY>'` |
 | K07 | not_found | `there is no <kind> with the id '<value>'. To find it: <example of the entity of that kind>` |
 | K08 | wrong_kind | `parent = needs the id of the commented record, for example '<KEY>-23'. Got '<value>'.` |
+| K09 | wrong_kind | `parent = needs the id of a feature or of an epic, for example '<KEY>-23' or '<KEY>-E-1'. Got '<value>'.` |
 
 In N02, `<field hint>` is ` Features cannot be filtered by goal.` for the
 words `goal` and `goal_id` on features, and empty otherwise.
@@ -2876,13 +3045,15 @@ In C01, `<parents>` are the fields of the read routes of the entity other
 than `id`, joined by ` or `, and `<conditions>` are the same fields, each
 as `<field> = '...'`, joined by ` or `. For comments the text is `comments
 are listed per record: add parent = '...' to WHERE. Example: <example of
-comments>`. For statuses `<parents>` is `product`.
+comments>`. For watchers it is the same text with `watchers` in the two
+places of `comments`. For statuses `<parents>` is `product`.
 
 In C02, `<narrowing hint>` depends on the list that was read:
 
 - for the account-wide list: `Narrow it down, for example with product = '<KEY>'`
 - for another list: `Narrow it down, for example with <field> = '<example id>'`. `<field>` is the first parent filter of the entity, other than `product`, that the WHERE condition does not use
 - when there is no such filter: `Use LIMIT without ORDER BY, GROUP BY and DISTINCT to read the first records, or COUNT(*) alone to count them.`
+- for the list of users that watcher-statement reads for an e-mail address: `Write the id of the user in place of the e-mail address.`
 
 In P01, `<keys>` are the product keys of the account in alphabetical
 order, joined by a comma and a space.
@@ -2935,6 +3106,10 @@ Messages of write statements:
 | W31 | bad_name | `custom fields cannot be set in INSERT. Leave out <name>, create the record, and then send: UPDATE <entity> SET <name> = '...' WHERE id = '...'` |
 | W32 | bad_value | `<field>: there is no option '<value>'. Options: <options>` |
 | W33 | syntax | `the field <field> is given twice. A statement sets each field once.` |
+| W34 | syntax | `watchers have no id. To remove one watcher: DELETE FROM watchers WHERE parent = '...' AND user = '...'. parent is the id of a feature or of an epic. user is 'me', an e-mail address or the id of a user.` |
+| W35 | bad_name | `the field watchers of <entity> cannot be set, because an update would replace all watchers. To add one: INSERT INTO watchers (parent, user) VALUES ('...', '...'). To remove one: DELETE FROM watchers WHERE parent = '...' AND user = '...'. user is 'me', an e-mail address or the id of a user.` |
+| W36 | api_error | `Aha! accepted the update of <kind> <ID>, and <user> is <state>. Watchers now: <watcher list>` |
+| W37 | not_found | `<user> is not a watcher of <kind> <ID>. Watchers: <watcher list>` |
 
 The IDs are not continuous. W01 to W08, W10 and W11 are messages of
 libaql.
@@ -2951,8 +3126,13 @@ in INSERT only.` `<parent note>` is `, and parent
 in INSERT` when the entity has the operation create, and empty otherwise.
 `<custom write hint>` is `. Custom fields, with UPDATE only: <writable
 custom list>` when the writable custom list is not empty, and empty
-otherwise. In W17, `<custom guard hint>` is `. Custom fields of <entity>:
-<custom list>` when the custom list is not empty, and empty otherwise.
+otherwise. It is also empty when `<field>` of the opening is a field of
+the catalog. A statement whose field words are all catalog names then
+causes no request for the custom field definitions. The hint is there for
+an unknown word and for a custom field that cannot be set, because the
+definitions were read for both. In W17, `<custom guard hint>` is `. Custom
+fields of <entity>: <custom list>` when the custom list is not empty, and
+empty otherwise.
 
 In W33, `<field>` is the name of the field in the catalog, whatever the
 statement writes. For a custom field it is `custom.` and its key.
@@ -2961,10 +3141,11 @@ In W31, `<name>` is the name of the custom field, `custom.` and its key. In
 W32, `<field>` is that name too. `<options>` are the texts of the options
 in the order of their list, joined by a comma and a space.
 
-In W18, `<parent text>` is `a release`, `a product`, `a feature` or `the
-record to comment on`. In W19, `<field>` is the field that is missing:
-`name`, `body` for a comment, or `success_metric` for a goal. For a goal
-without both it is `name`. In W21, `<names>` are the names of the workflow
+In W18, `<parent text>` is `a release`, `a product`, `a feature`, `the
+record to comment on` or, for watchers, `the feature or epic to watch`. In
+W19, `<field>` is the field that is missing: `name`, `body` for a comment,
+`user` for a watcher, or `success_metric` for a goal. For a goal without
+both it is `name`. In W21, `<names>` are the names of the workflow
 statuses in workflow order, joined by a comma and a space. When the
 product names no workflow for the entity, `<names>` is `(none)`.
 
@@ -2982,6 +3163,18 @@ letters without its last hyphen and the number after it: `DEMO-1` for
 In W29, for a field without a value the text is `nothing was changed:
 <singular> <id> has no <field>, not '<value>'`.
 
+W34 and W35 show statements with `'...'` in the places of the parent and
+of the user. resolve-statement accepts them as they are, and
+watcher-statement then answers the value `...` with K09. In W35,
+`<entity>` is features or epics.
+
+In W36 and W37, `<kind>` is the kind of the parent, `<ID>` is the parent
+in capital letters, and `<user>` is the user as watcher-statement, step 5,
+names it. In W36, `<state>` is `not among its watchers` after an INSERT
+and `still among its watchers` after a DELETE, and the watcher list is the
+list of the second reading. In W37 it is the list that the statement
+read.
+
 Messages for failed requests:
 
 | ID | Kind | Text |
@@ -2991,6 +3184,7 @@ Messages for failed requests:
 | X03 | api_error | `aha: API error (status <n>) on <method> <route>: <answer>` |
 | X04 | not_authorized | `Aha! refused the request (status <n>): the API key is not valid for the account <subdomain>, or it has no permission for this record. Repeating the statement does not help.` |
 | X05 | api_error | `Aha! returned this list of <entity> without custom fields. A record that is read by its id has them: add <id field> = '...' to WHERE.` |
+| X06 | api_error | `Aha! returned this list of <entity> without watchers. A record that is read by its id has them: add id = '...' to WHERE.` |
 
 In X02, `<reason>` is one of these texts:
 
@@ -3002,7 +3196,10 @@ In X02, `<reason>` is one of these texts:
 `<write hint>` is ` The change may have been made. Read the record before
 you send the statement again.` for ApiCreate, ApiUpdate and ApiDelete. It
 is empty for ApiList and ApiGet. It is also empty when the reason is the
-certificate or the proxy, because then no request was sent.
+certificate or the proxy, because then no request was sent. The one
+exception to both is the reading of the watchers after their update
+(watcher-statement, step 9). It has the hint for every reason, because
+the update was sent before it.
 
 In X03 and W30, `<answer>` is the first 300 characters of the text that
 the API returned, and `(no text)` when it returned none. W30 has the text
@@ -3024,6 +3221,7 @@ Notes in the result of a read statement:
 | H07 | `No <singular> has exactly the name '<value>'. name = compares the whole name; to search inside names use: name CONTAINS '<value>'` |
 | H08 | `The <singular> <ID> exists, and another condition of the statement is not true for it. To see the record: SELECT * FROM <entity> WHERE <id field> = '<ID>'` |
 | H09 | `<PRODUCT> has statuses for: <entities>.` |
+| H10 | `The subquery returned no value. IN is then true for no record, and the records of the statement were not read.` |
 
 In H08, `<ID>` is the id of the record as the record has it. In H09,
 `<entities>` are the values of `entity` that the product has statuses for,
@@ -3085,16 +3283,20 @@ ERRORS:
 - The Aha! API returns the member `custom_fields` with a record that is read by its id. It also returns that member with the records of a list when the parameter `fields` names it. The first is documented. Both were observed on one account on 2026-11-24, the second on the feature list of a product and on the product list.
 - The Aha! API accepts the member `custom_fields` in an update, next to other members, with one value per key. The documentation shows a text value. On 2026-11-24 an update with this member alone set lists with fixed options on one account. One option was sent as its text, and several options as a list of texts. An empty list removed them. The forms of write-request for numbers, dates, tags, users and notes are not documented and were not observed. This member next to other members was not observed either.
 - The Aha! API accepts the values of write-request in an update of a feature. They are the status as its name, the user as an e-mail address, the release and the initiative as ids, and the tags as one text. This was observed on one account on 2026-11-24.
-- The create route and the delete route of every entity that can be changed work as the catalog says. This was observed on one account on 2026-11-24; a comment was created on a feature only. An update was observed for features, epics, requirements and goals.
+- The create route and the delete route of every entity that can be changed work as the catalog says. This was observed on one account on 2026-11-24; a comment was created on a feature only. Watchers are not part of that run: they have no routes of their own, and the two points on watchers below say what was observed for them. An update was observed for features, epics, requirements and goals.
 - The record of a product names the workflow of each record kind in a member whose name ends in `_workflow`. The list of workflows of the product has that workflow. This was observed on two products of one account on 2026-11-24, where features, epics and requirements named one workflow. The API documentation shows the same members.
 - The Aha! API creates a goal only when the request has a success metric with a name. An update takes the status of a goal as `workflow_status`. Both were observed on one account on 2026-11-24. A new goal takes its status inside `success_metric`, as the documentation shows; this was observed on the same day. An update with a new text in `success_metric.name` is answered without an error and does not change the text. The documentation shows no other form for it.
 - The Aha! API writes a timestamp as text in an ISO 8601 form. The runs of 2026-11-24 did not record which form: with or without a fraction of the second, with `Z` or with an offset. The server reads each of these forms, so no result depends on it. The fixture account uses the form with milliseconds and `Z`.
 - The account-wide lists that the catalog marks with name search accept the parameter `q`. For `name = text` and `name CONTAINS text` the server sends it and then evaluates the condition itself. For `name MATCH 'text'` the answer of Aha! is the result. What that search finds is decided by Aha!, and no run for this specification has recorded it. FakeAha finds the text inside the name, without regard to case.
+- The Aha! API returns the watchers of a feature and of an epic in the member `watchers`, and only when the parameter `fields` of the request names it. A record that is read by its id without `fields` has no such member. With `fields=watchers` it has the member, and so has each record of a list whose `fields` names it. One watcher is an object with `id`, `name`, `email` and `avatar_url`. This was observed on one account on 2026-12-07, for a feature and an epic that were read by their ids, and for the lists /releases/{release}/features and /releases/{release}/epics. The other list routes of the two entities were not requested with `watchers`.
+- An update of a feature or of an epic with the member `watchers` replaces the watchers of the record. The member is a list of user ids. An id that is written as a JSON string makes that user a watcher. An empty list removes all watchers. A watcher that the list does not name is a watcher no more. An e-mail address in the list is answered with the status 200 and has no effect. The user who creates a record is its watcher from the start, also when the record is created through the API. All this was observed on one account on 2026-12-07, with two users. The documentation shows the member with numbers, and it does not say whether an update replaces the list.
+- The Aha! API names the user who created a feature or an epic in the object `created_by_user`. A record that is read by its id has it, and so has a record of a list whose `fields` names it. This was observed on one account on 2026-12-07, for a feature and an epic that were read by their ids, and for the lists /releases/{release}/features and /releases/{release}/epics.
+- The Aha! API accepts three more members in an update. `epic` in an update of a feature puts the feature into that epic. `assigned_to_user` in an update of an epic sets its user, as an e-mail address. `release` in an update of an epic moves the epic; a feature of the epic stays in its release and keeps its epic. An epic or a release that does not exist is answered with the status 400 and the text `Unable to find epic for` or `Unable to find release for`, followed by the value. This was observed on one account on 2026-12-07. On the same day `epic` as JSON null took a feature out of its epic. `epic` as empty text and `release` as empty text were answered with the status 400. The server sends none of these three forms.
 
 ## POSTCONDITIONS
 
 - After a read statement or a describe statement, no data in Aha! has changed.
-- After a call of `execute` that returns a result, exactly one record was created, changed or deleted, and the result gives its id. With dry_run true, no record was created, changed or deleted.
+- After a call of `execute` that returns a result, exactly one record was created, changed or deleted, and the result gives its id. With dry_run true, no record was created, changed or deleted. A statement on watchers changes the watched record, and its result names that record as `parent`. An INSERT for a user who watches the record already changes no record, and its result says so.
 - After a write statement that returns an error from parsing, from name resolution, from the id check, from a guard or from a value check, no data in Aha! has changed.
 - Every result of a read statement gives its scope, and it says so when rows were cut.
 - Every error gives the valid names or values, or a statement that can be sent as it is.
@@ -3139,6 +3341,11 @@ ERRORS:
 - [observable] a statement with a join reads each of its two entities once, and a subquery is run once, before the statement around it reads its records
 - [observable] the values that a subquery gives are complete: default_limit and max_limit do not cut them
 - [observable] the result of a statement with HAVING has a group only when the HAVING condition is true for it
+- [observable] a statement that adds or removes a watcher sends all watchers of the record in one request: every watcher that the record had before is in it, except the user that the statement removes, and the only other user in it is the user that the statement adds
+- [observable] no statement sets the watchers of a record as a field: INSERT and UPDATE with the field watchers are errors and change nothing
+- [observable] the server sends a list of watchers only after it has read the watchers of that record in the same statement, and the result of the statement shows the watchers that a second reading returns
+- [observable] the field watchers is in the result of a read statement only when the statement names it, and a request asks Aha! for watchers only for a statement that names that field or for a statement on the entity watchers
+- [observable] a subquery that gives no value for a conjunct of the WHERE condition causes no request for the records of the statement around it
 - [implementation] the certificate for the host of Aha! is checked against the trust store on every connection, also inside the tunnel of a proxy, and no setting turns the check off
 - [implementation] in http mode the server keeps no credential and no data of Aha! after a request is answered
 - [implementation] the code of the server reads the variables AHA_SUBDOMAIN, AHA_API_KEY, AHA_DEFAULT_PRODUCT and AHA_READ_ONLY and no other; the standard library of the language reads HTTPS_PROXY, https_proxy, NO_PROXY and no_proxy for the way to Aha!, and SSL_CERT_FILE and SSL_CERT_DIR for the trust store
@@ -3714,7 +3921,7 @@ WHEN:
   and read-statement runs it
 THEN:
   the tool result is
-  `{"entity":"features","scope":"product DEMO","count":3,"records":[{"id":"DEMO-2","name":"Offline maps","status":"Under consideration","release":"DEMO-R-2"},{"id":"DEMO-4","name":"Live video feed","status":"Under consideration","release":"DEMO-R-3"},{"id":"DEMO-6","name":"Route planner","status":"Under consideration","release":"DEMO-R-1"}],"note":"* shows id, name, status, release. Other fields of features: initiative, epic, assigned_to, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url."}`
+  `{"entity":"features","scope":"product DEMO","count":3,"records":[{"id":"DEMO-2","name":"Offline maps","status":"Under consideration","release":"DEMO-R-2"},{"id":"DEMO-4","name":"Live video feed","status":"Under consideration","release":"DEMO-R-3"},{"id":"DEMO-6","name":"Route planner","status":"Under consideration","release":"DEMO-R-1"}],"note":"* shows id, name, status, release. Other fields of features: initiative, epic, assigned_to, created_by, watchers, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url."}`
 
 ### EXAMPLE: record_by_id_has_all_fields (of: read-statement)
 GIVEN:
@@ -3724,11 +3931,14 @@ WHEN:
   and read-statement runs it
 THEN:
   `scope` is `feature DEMO-3` and `count` is 1
-  the row has the 17 fields of features in catalog order, and after them
-  the six custom fields that have a value in DEMO-3
+  the row has 18 fields: the fields of features in catalog order, without
+  the field watchers. After them it has the six custom fields that have a
+  value in DEMO-3
   id is `DEMO-3`, name is `Live dashboard`, status is `In development`,
-  release is `DEMO-R-3`, initiative is `DEMO-S-1` and product is `DEMO`
+  release is `DEMO-R-3`, initiative is `DEMO-S-1`, created_by is
+  `test.user@example.com` and product is `DEMO`
   epic and assigned_to are null
+  the row has no label `watchers`
   the result has no `note`
   FakeAha recorded one ApiGet call on /features/DEMO-3, one ApiList call on
   /products, one ApiList call on /custom_field_definitions and no other call
@@ -3855,7 +4065,7 @@ WHEN:
   the tool query is called with query = `SELECT * FROM features WHERE id = 'DEMO-1'`
   and read-statement adds the star custom fields
 THEN:
-  the row has the 17 fields of features in catalog order
+  the row has the 18 fields that `*` shows for a feature, in catalog order
   after them it has exactly these labels and values, in this order:
   `custom.customer` with `Acme`, `custom.effort_days` with 12.5,
   `custom.go_live` with `2026-04-15`, `custom.markets` with `EMEA, APAC`,
@@ -3869,13 +4079,13 @@ THEN:
 WHEN:
   the tool query is called with query = `SELECT * FROM features WHERE id = 'DEMO-2'`
 THEN:
-  after the 17 fields the row has `custom.effort_days` with 8 and
+  after the 18 fields the row has `custom.effort_days` with 8 and
   `custom.priority` with `Medium`, and no other label
 WHEN:
   the tool query is called with query =
   `SELECT *, custom.platforms FROM features WHERE id = 'DEMO-2'`
 THEN:
-  the row has the 17 fields, then `custom.platforms` with null, then
+  the row has the 18 fields, then `custom.platforms` with null, then
   `custom.effort_days` with 8 and `custom.priority` with `Medium`
 WHEN:
   the tool query is called with query =
@@ -3959,15 +4169,19 @@ WHEN:
   and describe-statement answers it
 THEN:
   `entity` is `features` and `about` is `Features. Each feature is in one release.`
-  `fields` has 17 objects with the names id, name, status, release,
-  initiative, epic, assigned_to, product, start_date, due_date, tags, score,
-  progress, description, created_at, updated_at, url, in this order
-  the objects of name, status, release, initiative, assigned_to, start_date,
-  due_date, tags and description have `"writable":true`; no other object
-  has a member `writable`
+  `fields` has 19 objects with the names id, name, status, release,
+  initiative, epic, assigned_to, created_by, watchers, product, start_date,
+  due_date, tags, score, progress, description, created_at, updated_at, url,
+  in this order
+  the objects of name, status, release, initiative, epic, assigned_to,
+  start_date, due_date, tags and description have `"writable":true`; no
+  other object has a member `writable`
   the type of release is `id of a release`, of initiative `id of an initiative`,
   of assigned_to `user (e-mail address)`, of product `product key`, of
   start_date `date (YYYY-MM-DD)` and of created_at `timestamp`
+  the object of created_by is `{"name":"created_by","type":"user (e-mail address)"}`
+  the object of watchers is
+  `{"name":"watchers","type":"users (e-mail addresses), separated by commas"}`
   `custom_fields` follows `fields` and has 9 objects with the names
   custom.customer, custom.effort_days, custom.go_live, custom.markets,
   custom.platforms, custom.priority, custom.release_notes, custom.reviewers,
@@ -4012,7 +4226,7 @@ WHEN:
   the tool query is called with query = `DESCRIBE`
   and describe-statement answers it
 THEN:
-  `entities` has 12 objects, one per catalog entity in catalog order
+  `entities` has 13 objects, one per catalog entity in catalog order
   the first object is
   `{"entity":"products","about":"Products (workspaces). The key of a product, for example PROD, starts the id of its records."}`
   `note` is
@@ -4513,7 +4727,7 @@ WHEN:
   and resolve-statement reads it
 THEN:
   the tool result is an error with the message
-  `unknown field 'bogus' on features. Fields of features that can be set: name, status, release, initiative, assigned_to, start_date, due_date, tags, description, and parent in INSERT. Custom fields, with UPDATE only: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers`
+  `unknown field 'bogus' on features. Fields of features that can be set: name, status, release, initiative, epic, assigned_to, start_date, due_date, tags, description, and parent in INSERT. Custom fields, with UPDATE only: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers`
   no write request
 
 ### EXAMPLE: update_of_a_field_that_is_set_in_insert_only (of: resolve-statement)
@@ -4569,7 +4783,7 @@ WHEN:
   and resolve-statement reads it
 THEN:
   the tool result is an error with the message
-  `users cannot be changed. Entities that can be changed: releases, features, epics, requirements, initiatives, goals, ideas, comments`
+  `users cannot be changed. Entities that can be changed: releases, features, epics, requirements, initiatives, goals, ideas, comments, watchers`
   FakeAha recorded no call
 
 ### EXAMPLE: products_cannot_be_changed (of: resolve-statement)
@@ -4581,7 +4795,7 @@ WHEN:
   and resolve-statement reads it
 THEN:
   the tool result is an error with the message
-  `products cannot be changed. Entities that can be changed: releases, features, epics, requirements, initiatives, goals, ideas, comments`
+  `products cannot be changed. Entities that can be changed: releases, features, epics, requirements, initiatives, goals, ideas, comments, watchers`
   FakeAha recorded no call
 
 ### EXAMPLE: label_of_a_custom_field (of: resolve-statement)
@@ -4771,7 +4985,7 @@ WHEN:
   and resolve-statement reads it
 THEN:
   the tool result is an error with the message
-  `the field custom.value_score of features cannot be set. Fields of features that can be set: name, status, release, initiative, assigned_to, start_date, due_date, tags, description, and parent in INSERT. Custom fields, with UPDATE only: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers`
+  `the field custom.value_score of features cannot be set. Fields of features that can be set: name, status, release, initiative, epic, assigned_to, start_date, due_date, tags, description, and parent in INSERT. Custom fields, with UPDATE only: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers`
   FakeAha recorded no ApiGet call on /features/DEMO-1
   no write request
 
@@ -4975,22 +5189,23 @@ WHEN:
   and custom-fields cannot read the definitions
 THEN:
   the tool result is an error with the message
-  `the custom fields of the account cannot be read with this API key (status 403). Fields of features: id, name, status, release, initiative, epic, assigned_to, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  `the custom fields of the account cannot be read with this API key (status 403). Fields of features: id, name, status, release, initiative, epic, assigned_to, created_by, watchers, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
 WHEN:
   the tool query is called with query =
   `SELECT id, severity FROM features WHERE product = 'DEMO'`
 THEN:
   the tool result is an error with the message
-  `unknown field 'severity' on features. Fields of features: id, name, status, release, initiative, epic, assigned_to, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  `unknown field 'severity' on features. Fields of features: id, name, status, release, initiative, epic, assigned_to, created_by, watchers, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
 WHEN:
   the tool query is called with query = `DESCRIBE features`
 THEN:
-  `fields` has 17 objects, and the result has no member `custom_fields`
+  `fields` has 19 objects, and the result has no member `custom_fields`
 WHEN:
   the tool query is called with query = `SELECT * FROM features WHERE id = 'DEMO-1'`
 THEN:
   the tool result is no error
-  the row has the 17 fields of features in catalog order and no other label
+  the row has the 18 fields that `*` shows for a feature, in catalog order,
+  and no other label
 WHEN:
   the tool query is called with query =
   `SELECT id, name FROM features WHERE release = 'DEMO-R-2'`
@@ -5055,7 +5270,7 @@ WHEN:
   and resolve-names does not find the word severity
 THEN:
   the tool result is an error with the message
-  `unknown field 'severity' on features. Fields of features: id, name, status, release, initiative, epic, assigned_to, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url. Custom fields of features: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers, custom.value_score. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  `unknown field 'severity' on features. Fields of features: id, name, status, release, initiative, epic, assigned_to, created_by, watchers, product, start_date, due_date, tags, score, progress, description, created_at, updated_at, url. Custom fields of features: custom.customer, custom.effort_days, custom.go_live, custom.markets, custom.platforms, custom.priority, custom.release_notes, custom.reviewers, custom.value_score. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
   FakeAha recorded exactly one call: ApiList on /custom_field_definitions,
   because severity could be the key of a custom field
 
@@ -5067,7 +5282,7 @@ WHEN:
   and resolve-names does not find the word tickets
 THEN:
   the tool result is an error with the message
-  `unknown entity 'tickets'. Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, users, statuses, me. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  `unknown entity 'tickets'. Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, watchers, users, statuses, me. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
 
 ### EXAMPLE: users_cannot_be_filtered_by_product (of: resolve-names)
 GIVEN:
@@ -6090,7 +6305,11 @@ WHEN:
   `SELECT name FROM statuses WHERE product = 'PROD' AND entity = 'features'`;
   `DESCRIBE features`;
   `SELECT id, custom.customer FROM features WHERE id = 'PROD-23'`;
-  `UPDATE features SET custom.priority = '...' WHERE id = '...'`
+  `UPDATE features SET custom.priority = '...' WHERE id = '...'`;
+  the two statements of the line of the description of `execute` that
+  starts with `Watchers of`;
+  `INSERT INTO watchers (parent, user) VALUES ('...', '...')`;
+  `DELETE FROM watchers WHERE parent = '...' AND user = '...'`
 THEN:
   resolve-statement returns a statement for each of them
 
@@ -6202,7 +6421,7 @@ WHEN:
   and choose-example-key runs for the message
 THEN:
   stderr contains the line
-  `error: unknown entity 'bugs'. Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, users, statuses, me. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  `error: unknown entity 'bugs'. Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, watchers, users, statuses, me. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
   exit_code = 1
   FakeAha recorded exactly one call: ApiList on /products
 
@@ -6495,6 +6714,594 @@ THEN:
   exit_code = 1
   FakeAha recorded exactly one call: ApiList on /products
 
+### EXAMPLE: watchers_of_the_records_of_a_list (of: plan-fetch)
+GIVEN:
+  the fixture account, in which DEMO-1 has two watchers and DEMO-2 has none
+WHEN:
+  the tool query is called with query =
+  `SELECT id, watchers FROM features WHERE release = 'DEMO-R-2'`
+  and plan-fetch asks the list for the watchers
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"release DEMO-R-2","count":2,"records":[{"id":"DEMO-1","watchers":"test.user@example.com, second.user@example.com"},{"id":"DEMO-2","watchers":null}]}`
+  FakeAha recorded exactly one call: ApiList on /releases/DEMO-R-2/features,
+  page 1, and its parameter `fields` names `watchers`
+WHEN:
+  the tool query is called with query =
+  `SELECT id, name FROM features WHERE release = 'DEMO-R-2'`
+THEN:
+  the parameter `fields` of the ApiList call names neither `watchers` nor
+  `created_by_user`
+
+### EXAMPLE: watchers_of_a_record_that_is_read_by_its_id (of: plan-fetch)
+GIVEN:
+  the fixture account, in which DEMO-3 has the one watcher Second User
+WHEN:
+  the tool query is called with query =
+  `SELECT id, watchers FROM features WHERE id = 'demo-3'`
+  and plan-fetch reads the watchers with a second request
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"feature DEMO-3","count":1,"records":[{"id":"DEMO-3","watchers":"second.user@example.com"}]}`
+  FakeAha recorded two ApiGet calls on /features/DEMO-3 and no other call:
+  the first without the parameter `fields`, the second with fields = `watchers`
+WHEN:
+  the tool query is called with query =
+  `SELECT id, name FROM features WHERE id = 'DEMO-3'`
+THEN:
+  FakeAha recorded exactly one call: ApiGet on /features/DEMO-3
+WHEN:
+  the tool query is called with query =
+  `SELECT id, watchers FROM epics WHERE id = 'DEMO-E-1'`
+THEN:
+  the tool result is
+  `{"entity":"epics","scope":"epic DEMO-E-1","count":1,"records":[{"id":"DEMO-E-1","watchers":"test.user@example.com"}]}`
+
+### EXAMPLE: list_without_watchers_is_an_error (of: plan-fetch)
+GIVEN:
+  the fixture account
+  FakeAha leaves the member `watchers` out of every record of a list
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE release = 'DEMO-R-2' AND watchers = 'me'`
+  and plan-fetch finds no record of page 1 with the member
+THEN:
+  the tool result is an error with the message
+  `Aha! returned this list of features without watchers. A record that is read by its id has them: add id = '...' to WHERE.`
+
+### EXAMPLE: watchers_in_a_condition (of: evaluate-condition)
+GIVEN:
+  the fixture account, in which Test User is the current user. DEMO-1 has
+  the watchers Test User and Second User, DEMO-3 has the watcher Second
+  User, and the epic DEMO-E-1 has the watcher Test User
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' AND watchers = 'me'`
+  and evaluate-condition compares each watcher with the current user
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":1,"records":[{"id":"DEMO-1"}]}`
+  FakeAha recorded one ApiGet call on /me
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' AND watchers = 'Second User'`
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":2,"records":[{"id":"DEMO-1"},{"id":"DEMO-3"}]}`
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' AND watchers IS NOT NULL`
+THEN:
+  the tool result is the same
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM epics WHERE product = 'DEMO' AND watchers CONTAINS 'test.user'`
+THEN:
+  the tool result is
+  `{"entity":"epics","scope":"product DEMO","count":1,"records":[{"id":"DEMO-E-1"}]}`
+
+### EXAMPLE: watchers_of_one_record (of: entity-catalog)
+GIVEN:
+  the fixture account, in which DEMO-1 has the watchers Test User and
+  Second User, and DEMO-2 has no watcher
+WHEN:
+  the tool query is called with query =
+  `SELECT user, name FROM watchers WHERE parent = 'demo-1'`
+  and the entity-catalog gives the route of the entity watchers
+THEN:
+  the tool result is
+  `{"entity":"watchers","scope":"feature DEMO-1","count":2,"records":[{"user":"test.user@example.com","name":"Test User"},{"user":"second.user@example.com","name":"Second User"}]}`
+  FakeAha recorded exactly one call: ApiGet on /features/DEMO-1 with
+  fields = `watchers`
+WHEN:
+  the tool query is called with query = `SELECT * FROM watchers WHERE epic = 'DEMO-E-1'`
+THEN:
+  the tool result is
+  `{"entity":"watchers","scope":"epic DEMO-E-1","count":1,"records":[{"user":"test.user@example.com","name":"Test User"}],"note":"* shows user, name. Other fields of watchers: parent."}`
+WHEN:
+  the tool query is called with query =
+  `SELECT parent, user FROM watchers WHERE parent = 'DEMO-1' AND user = 'me'`
+THEN:
+  the tool result is
+  `{"entity":"watchers","scope":"feature DEMO-1","count":1,"records":[{"parent":"DEMO-1","user":"test.user@example.com"}]}`
+WHEN:
+  the tool query is called with query =
+  `SELECT COUNT(*) FROM watchers WHERE parent = 'DEMO-2'`
+THEN:
+  the tool result is
+  `{"entity":"watchers","scope":"feature DEMO-2","count":1,"records":[{"COUNT(*)":0}]}`
+
+### EXAMPLE: watchers_are_read_per_record (of: plan-fetch)
+GIVEN:
+  the fixture account, which has no feature DEMO-99
+WHEN:
+  the tool query is called with query = `SELECT user FROM watchers`
+  and plan-fetch finds no route
+THEN:
+  the tool result is an error with the message
+  `watchers are listed per record: add parent = '...' to WHERE. Example: SELECT user, name FROM watchers WHERE parent = 'PROD-23'`
+WHEN:
+  the tool query is called with query =
+  `SELECT user FROM watchers WHERE parent = 'DEMO-R-2'`
+THEN:
+  the tool result is an error with the message
+  `parent = needs the id of a feature or of an epic, for example 'PROD-23' or 'PROD-E-1'. Got 'DEMO-R-2'.`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query =
+  `SELECT user FROM watchers WHERE parent = 'DEMO-99'`
+THEN:
+  the tool result is an error with the message
+  `there is no feature with the id 'DEMO-99'. To find it: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+
+### EXAMPLE: add_a_watcher (of: watcher-statement)
+GIVEN:
+  the fixture account, in which DEMO-3 has the one watcher Second User and
+  Test User is the current user
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('demo-3', 'me')`
+  and watcher-statement runs it
+THEN:
+  the tool result is
+  `{"parent":"DEMO-3","user":"test.user@example.com","watchers":"second.user@example.com, test.user@example.com","message":"test.user@example.com added to the watchers of feature DEMO-3"}`
+  FakeAha recorded these calls and no other, in this order: ApiGet on /me,
+  ApiGet on /features/DEMO-3 with fields = `watchers`, ApiUpdate on
+  /features/DEMO-3 with the body
+  `{"feature":{"watchers":["7000000000000000901","7000000000000000900"]}}`,
+  and ApiGet on /features/DEMO-3 with fields = `watchers`
+  the diagnostic output has exactly one new line, and it has the form
+  `<time> execute account=example op=insert entity=watchers id=DEMO-3 result=ok`
+
+### EXAMPLE: add_a_watcher_by_the_e_mail_address (of: watcher-statement)
+GIVEN:
+  the fixture account, in which the epic DEMO-E-1 has the one watcher Test
+  User
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('DEMO-E-1', 'Second.User@Example.com')`
+  and watcher-statement finds the id of the user in the list of users
+THEN:
+  the tool result is
+  `{"parent":"DEMO-E-1","user":"second.user@example.com","watchers":"test.user@example.com, second.user@example.com","message":"second.user@example.com added to the watchers of epic DEMO-E-1"}`
+  FakeAha recorded one ApiList call on /users, and it came after the first
+  ApiGet call on /epics/DEMO-E-1
+  FakeAha recorded one ApiUpdate call on /epics/DEMO-E-1 with the body
+  `{"epic":{"watchers":["7000000000000000900","7000000000000000901"]}}`
+
+### EXAMPLE: add_a_user_who_watches_already (of: watcher-statement)
+GIVEN:
+  the fixture account, in which DEMO-1 has the watchers Test User and
+  Second User
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('DEMO-1', 'second.user@example.com')`
+  and watcher-statement finds the user among the watchers
+THEN:
+  the tool result is
+  `{"parent":"DEMO-1","user":"second.user@example.com","watchers":"test.user@example.com, second.user@example.com","message":"second.user@example.com already watches feature DEMO-1. Nothing was changed."}`
+  FakeAha recorded exactly one call: ApiGet on /features/DEMO-1 with
+  fields = `watchers`
+  no write request
+
+### EXAMPLE: remove_a_watcher (of: watcher-statement)
+GIVEN:
+  the fixture account, in which DEMO-1 has the watchers Test User and
+  Second User
+WHEN:
+  the tool execute is called with statement =
+  `DELETE FROM watchers WHERE parent = 'DEMO-1' AND user = 'me'`
+  and watcher-statement runs it
+THEN:
+  the tool result is
+  `{"parent":"DEMO-1","user":"test.user@example.com","watchers":"second.user@example.com","message":"test.user@example.com removed from the watchers of feature DEMO-1"}`
+  FakeAha recorded one ApiUpdate call on /features/DEMO-1 with the body
+  `{"feature":{"watchers":["7000000000000000901"]}}`
+  FakeAha recorded no ApiDelete call
+
+### EXAMPLE: remove_the_last_watcher (of: watcher-statement)
+GIVEN:
+  the fixture account, in which DEMO-3 has the one watcher Second User
+WHEN:
+  the tool execute is called with statement =
+  `DELETE FROM watchers WHERE user = '7000000000000000901' AND parent = 'DEMO-3'`
+  and watcher-statement sends an empty list
+THEN:
+  the tool result is
+  `{"parent":"DEMO-3","user":"second.user@example.com","watchers":null,"message":"second.user@example.com removed from the watchers of feature DEMO-3"}`
+  FakeAha recorded one ApiUpdate call on /features/DEMO-3 with the body
+  `{"feature":{"watchers":[]}}`
+
+### EXAMPLE: remove_a_user_who_does_not_watch (of: watcher-statement)
+GIVEN:
+  the fixture account, in which DEMO-3 has the one watcher Second User and
+  DEMO-2 has no watcher
+WHEN:
+  the tool execute is called with statement =
+  `DELETE FROM watchers WHERE parent = 'DEMO-3' AND user = 'me'`
+  and watcher-statement does not find the user among the watchers
+THEN:
+  the tool result is an error with the message
+  `test.user@example.com is not a watcher of feature DEMO-3. Watchers: second.user@example.com`
+  no write request
+WHEN:
+  the tool execute is called with statement =
+  `DELETE FROM watchers WHERE parent = 'DEMO-2' AND user = 'nobody@example.com'`
+THEN:
+  the tool result is an error with the message
+  `nobody@example.com is not a watcher of feature DEMO-2. Watchers: none`
+  FakeAha recorded no ApiList call on /users
+  no write request
+
+### EXAMPLE: watcher_that_is_no_user (of: watcher-statement)
+GIVEN:
+  the fixture account, which has no user with the e-mail address
+  nobody@example.com
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('DEMO-3', 'nobody@example.com')`
+  and watcher-statement finds no user with the address
+THEN:
+  the tool result is an error with the message
+  `user: there is no user 'nobody@example.com'. Use an e-mail address, or 'me' for yourself`
+  FakeAha recorded one ApiList call on /users
+  no write request
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('DEMO-3', 'Second User')`
+THEN:
+  the tool result is an error with the message
+  `user: there is no user 'Second User'. Use an e-mail address, or 'me' for yourself`
+  FakeAha recorded no call
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent) VALUES ('DEMO-3')`
+THEN:
+  the tool result is an error with the message
+  `user is required to create a watcher`
+  FakeAha recorded no call
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (user) VALUES ('me')`
+THEN:
+  the tool result is an error with the message
+  `parent is required: INSERT needs the column parent with the id of the feature or epic to watch. Form: INSERT INTO entity (parent, field, ...) VALUES ('parent id', 'value', ...)`
+  FakeAha recorded no call
+
+### EXAMPLE: watcher_of_a_record_that_has_none (of: watcher-statement)
+GIVEN:
+  the fixture account, which has no feature DEMO-99
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('DEMO-R-2', 'me')`
+  and watcher-statement checks the kind of the parent
+THEN:
+  the tool result is an error with the message
+  `parent = needs the id of a feature or of an epic, for example 'PROD-23' or 'PROD-E-1'. Got 'DEMO-R-2'.`
+  FakeAha recorded no call
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('DEMO-99', 'me')`
+THEN:
+  the tool result is an error with the message
+  `there is no feature with the id 'DEMO-99'. To find the id, use the query tool: SELECT id, name FROM features WHERE product = 'DEMO'`
+  no write request
+
+### EXAMPLE: update_that_aha_does_not_apply (of: watcher-statement)
+GIVEN:
+  the fixture account, which has no user with the id 7000000000000000999,
+  and in which DEMO-3 has the one watcher Second User
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO watchers (parent, user) VALUES ('DEMO-3', '7000000000000000999')`
+  and watcher-statement reads the watchers after the update
+THEN:
+  FakeAha recorded one ApiUpdate call on /features/DEMO-3 with the body
+  `{"feature":{"watchers":["7000000000000000901","7000000000000000999"]}}`,
+  and it answered that call with the status 200
+  the tool result is an error with the message
+  `Aha! accepted the update of feature DEMO-3, and 7000000000000000999 is not among its watchers. Watchers now: second.user@example.com`
+
+### EXAMPLE: dry_run_of_a_watcher (of: watcher-statement)
+GIVEN:
+  the fixture account
+  the environment has AHA_SUBDOMAIN = `example` and AHA_API_KEY = `fixture-key`
+WHEN:
+  manual-mode runs for the command line
+  `mcp-server-aha-aql execute dry-run=true statement="INSERT INTO watchers (parent, user) VALUES ('DEMO-3', 'me')"`
+THEN:
+  stdout is the line
+  `{"parent":"DEMO-3","user":"test.user@example.com","message":"would add test.user@example.com to the watchers of feature DEMO-3"}`
+  exit_code = 0
+  no write request
+WHEN:
+  manual-mode runs for the command line
+  `mcp-server-aha-aql execute dry-run=true statement="DELETE FROM watchers WHERE parent = 'DEMO-3' AND user = 'second.user@example.com'"`
+THEN:
+  stdout is the line
+  `{"parent":"DEMO-3","user":"second.user@example.com","message":"would remove second.user@example.com from the watchers of feature DEMO-3"}`
+  exit_code = 0
+  no write request
+
+### EXAMPLE: watchers_are_changed_one_user_at_a_time (of: resolve-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE epics SET watchers = 'second.user@example.com' WHERE id = 'DEMO-E-1'`
+  and resolve-statement refuses the assignment
+THEN:
+  the tool result is an error with the message
+  `the field watchers of epics cannot be set, because an update would replace all watchers. To add one: INSERT INTO watchers (parent, user) VALUES ('...', '...'). To remove one: DELETE FROM watchers WHERE parent = '...' AND user = '...'. user is 'me', an e-mail address or the id of a user.`
+  FakeAha recorded no call
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO features (parent, name, watchers) VALUES ('DEMO-R-3', 'Dark mode', 'me')`
+THEN:
+  the tool result is an error with the same message, with `features` in
+  the place of `epics`
+  no write request
+WHEN:
+  the tool execute is called with statement = `DELETE FROM watchers WHERE id = 'DEMO-3'`
+THEN:
+  the tool result is an error with the message
+  `watchers have no id. To remove one watcher: DELETE FROM watchers WHERE parent = '...' AND user = '...'. parent is the id of a feature or of an epic. user is 'me', an e-mail address or the id of a user.`
+  FakeAha recorded no call
+WHEN:
+  the tool execute is called with statement =
+  `DELETE FROM watchers WHERE parent = 'DEMO-3'`
+THEN:
+  the tool result is an error with the same message
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE watchers SET user = 'me' WHERE parent = 'DEMO-3'`
+THEN:
+  the tool result is an error with the message
+  `watchers cannot be changed. Entities that can be changed: releases, features, epics, requirements, initiatives, goals, ideas, comments`
+
+### EXAMPLE: guard_on_the_watchers (of: update-statement)
+GIVEN:
+  the fixture account, in which DEMO-3 has the one watcher Second User
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE features SET name = 'Live dashboard 2' WHERE id = 'DEMO-3' AND watchers = 'me'`
+  and update-statement reads the watchers for the guard
+THEN:
+  the tool result is an error with the message
+  `nothing was changed: feature DEMO-3 has watchers = 'second.user@example.com', not 'me'`
+  FakeAha recorded two ApiGet calls on /features/DEMO-3, the second with
+  fields = `watchers`
+  no write request
+
+### EXAMPLE: user_who_created_a_record (of: entity-catalog)
+GIVEN:
+  the fixture account, in which Second User created DEMO-2 and Test User
+  created the other features and the epic DEMO-E-1
+WHEN:
+  the tool query is called with query =
+  `SELECT id, created_by FROM features WHERE release = 'DEMO-R-2'`
+  and the entity-catalog gives the source of the field
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"release DEMO-R-2","count":2,"records":[{"id":"DEMO-1","created_by":"test.user@example.com"},{"id":"DEMO-2","created_by":"second.user@example.com"}]}`
+  the parameter `fields` of the ApiList call names `created_by_user`
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' AND creator = 'Second User'`
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":1,"records":[{"id":"DEMO-2"}]}`
+WHEN:
+  the tool query is called with query =
+  `SELECT id, created_by FROM epics WHERE created_by = 'me' AND product = 'DEMO'`
+THEN:
+  the tool result is
+  `{"entity":"epics","scope":"product DEMO","count":1,"records":[{"id":"DEMO-E-1","created_by":"test.user@example.com"}]}`
+
+### EXAMPLE: catalog_field_that_cannot_be_set (of: resolve-statement)
+GIVEN:
+  the fixture account, in which features have custom fields
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE features SET created_by = 'me' WHERE id = 'DEMO-2'`
+  and resolve-statement finds a field of the catalog that is not writable
+THEN:
+  the tool result is an error with the message
+  `the field created_by of features cannot be set. Fields of features that can be set: name, status, release, initiative, epic, assigned_to, start_date, due_date, tags, description, and parent in INSERT`
+  FakeAha recorded no call: the message names no custom field, so the
+  custom field definitions are not read
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE features SET score = 5 WHERE id = 'DEMO-1'`
+THEN:
+  the tool result is an error with the same message, with `score` in the
+  place of `created_by`
+  FakeAha recorded no call
+
+### EXAMPLE: epic_of_a_feature (of: update-statement)
+GIVEN:
+  the fixture account, in which no feature has an epic and which has no
+  epic DEMO-E-99
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE features SET epic = 'demo-e-1' WHERE id = 'DEMO-1'`
+  and update-statement sends the epic
+THEN:
+  the tool result is
+  `{"id":"DEMO-1","name":"CSV export","epic":"DEMO-E-1","message":"Feature DEMO-1 updated"}`
+  FakeAha recorded one ApiUpdate call on /features/DEMO-1 with the body
+  `{"feature":{"epic":"DEMO-E-1"}}`
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE features SET epic = 'DEMO-E-99' WHERE id = 'DEMO-2'`
+THEN:
+  the tool result is an error with the message
+  `aha: API error (status 400) on PUT /features/DEMO-2: {"error":"Unable to find epic for: \"DEMO-E-99\""}`
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE features SET epic = 'DEMO-R-2' WHERE id = 'DEMO-2'`
+THEN:
+  the tool result is an error with the message
+  `there is no epic with the id 'DEMO-R-2'. To find the id, use the query tool: SELECT id, name FROM epics WHERE product = 'DEMO'`
+  no write request
+
+### EXAMPLE: release_and_user_of_an_epic (of: update-statement)
+GIVEN:
+  the fixture account, in which the epic DEMO-E-1 is in the release
+  DEMO-R-3 and is assigned to no user. The account has no release DEMO-R-99
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE epics SET release = 'DEMO-R-4', assigned_to = 'me' WHERE id = 'DEMO-E-1'`
+  and update-statement sends both fields
+THEN:
+  the tool result is
+  `{"id":"DEMO-E-1","name":"Race day","release":"DEMO-R-4","assigned_to":"test.user@example.com","message":"Epic DEMO-E-1 updated"}`
+  FakeAha recorded one ApiUpdate call on /epics/DEMO-E-1 with the body
+  `{"epic":{"release":"DEMO-R-4","assigned_to_user":"test.user@example.com"}}`
+WHEN:
+  the tool execute is called with statement =
+  `UPDATE epics SET release = 'DEMO-R-99' WHERE id = 'DEMO-E-1'`
+THEN:
+  the tool result is an error with the message
+  `aha: API error (status 400) on PUT /epics/DEMO-E-1: {"error":"Unable to find release for: \"DEMO-R-99\""}`
+
+### EXAMPLE: subquery_without_values (of: read-statement)
+GIVEN:
+  the fixture account, in which no release has the name Winter release and
+  no feature has the name No such feature
+WHEN:
+  the tool query is called with query =
+  `SELECT id, name FROM features WHERE release IN (SELECT id FROM releases WHERE product = 'DEMO' AND name = 'Winter release')`
+  and the subquery gives no value
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":0,"records":[],"note":"The subquery returned no value. IN is then true for no record, and the records of the statement were not read."}`
+  FakeAha recorded one ApiList call on the release list of DEMO and no
+  call on a list of features
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM releases WHERE id IN (SELECT release FROM features WHERE product = 'DEMO' AND name = 'No such feature')`
+THEN:
+  the tool result is
+  `{"entity":"releases","scope":"product DEMO","count":0,"records":[],"note":"The subquery returned no value. IN is then true for no record, and the records of the statement were not read."}`
+  FakeAha recorded no call on a release
+WHEN:
+  the tool query is called with query =
+  `SELECT COUNT(*) FROM features WHERE release IN (SELECT id FROM releases WHERE product = 'DEMO' AND name = 'Winter release')`
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":1,"records":[{"COUNT(*)":0}],"note":"The subquery returned no value. IN is then true for no record, and the records of the statement were not read."}`
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE product = 'DEMO' AND release NOT IN (SELECT id FROM releases WHERE product = 'DEMO' AND name = 'Winter release')`
+  and the list without values is under NOT
+THEN:
+  the tool result is
+  `{"entity":"features","scope":"product DEMO","count":6,"records":[{"id":"DEMO-1"},{"id":"DEMO-2"},{"id":"DEMO-3"},{"id":"DEMO-4"},{"id":"DEMO-5"},{"id":"DEMO-6"}]}`
+
+### EXAMPLE: error_inside_a_subquery (of: resolve-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE release IN (SELECT id FROM tickets)`
+  and resolve-names does not know the entity of the subquery
+THEN:
+  the tool result is an error with the message
+  `in the subquery: unknown entity 'tickets'. Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, watchers, users, statuses, me. Example: SELECT id, name, status FROM features WHERE release = 'PROD-R-3'`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE release IN (SELECT id FROM releases WHERE product = 'DEMO' AND release_date = 'soon')`
+THEN:
+  the tool result is an error with the message
+  `in the subquery: release_date is a date: write the value as 'YYYY-MM-DD'. Got 'soon'.`
+  FakeAha recorded no call
+WHEN:
+  the tool query is called with query =
+  `SELECT id FROM features WHERE release IN (SELECT id FROM releases WHERE product = 'DEMO' HAVING name = 'x')`
+  and resolve-statement refuses the subquery through RefuseAt of libaql
+THEN:
+  the tool result is an error whose message starts with
+  `cannot read the statement at position 97 (name = 'x')): expected GROUP BY before HAVING, or an aggregate in the select list. Without groups, use WHERE.`
+
+### EXAMPLE: parent_given_twice (of: resolve-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO features (parent, release, name) VALUES ('DEMO-R-3', 'demo-r-3', 'Export to PDF')`
+  and resolve-statement compares the two parents without regard to case
+THEN:
+  the tool result is
+  `{"id":"DEMO-7","name":"Export to PDF","parent":"DEMO-R-3","message":"Feature DEMO-7 created"}`
+  FakeAha recorded one ApiCreate call on /releases/DEMO-R-3/features with
+  the body `{"feature":{"name":"Export to PDF"}}`
+WHEN:
+  the tool execute is called with statement =
+  `INSERT INTO features (parent, release, name) VALUES ('DEMO-R-3', 'DEMO-R-2', 'Export to PDF')`
+THEN:
+  the tool result is an error with the message
+  `the parent is given twice with different values`
+  FakeAha recorded no call
+
+### EXAMPLE: empty_text_is_no_value (of: convert-record)
+GIVEN:
+  the fixture account
+  FakeAha answers the ApiGet call on /releases/DEMO-R-2 with the record of
+  DEMO-R-2 in which the members `name` and `release_date` are empty text
+WHEN:
+  the tool query is called with query =
+  `SELECT id, name, release_date FROM releases WHERE id = 'DEMO-R-2'`
+  and convert-record takes the two members as absent
+THEN:
+  the tool result is
+  `{"entity":"releases","scope":"release DEMO-R-2","count":1,"records":[{"id":"DEMO-R-2","name":null,"release_date":null}]}`
+
+### EXAMPLE: describe_watchers (of: describe-statement)
+GIVEN:
+  the fixture account
+WHEN:
+  the tool query is called with query = `DESCRIBE watchers`
+  and describe-statement answers it
+THEN:
+  the tool result is
+  `{"entity":"watchers","about":"The users who watch a feature or an epic. parent is the id of the watched record.","fields":[{"name":"parent","type":"string"},{"name":"user","type":"user (e-mail address)","writable":"INSERT only"},{"name":"name","type":"string"}],"filter_by_parent":["parent = '...'"],"change_with_execute":["INSERT INTO watchers (parent, user) VALUES (...): parent is the id of a feature or of an epic","DELETE FROM watchers WHERE parent = '...' AND user = '...'"],"example":"SELECT user, name FROM watchers WHERE parent = 'PROD-23'"}`
+  FakeAha recorded no call
+
+### EXAMPLE: descriptions_name_the_watchers (of: tool-registration)
+GIVEN:
+  the fixture account
+  the setting default_product is `demo`
+WHEN:
+  tool-registration runs and an MCP client lists the tools
+THEN:
+  the description of `query` has the line
+  `Entities: products, releases, features, epics, requirements, initiatives, goals, ideas, comments, watchers, users, statuses, me.`
+  the description of `execute` has the line
+  `Watchers of a feature or an epic change one user at a time: INSERT INTO watchers (parent, user) VALUES ('DEMO-23', 'me') adds one, and DELETE FROM watchers WHERE parent = 'DEMO-23' AND user = 'me' removes one. user is 'me' or an e-mail address.`
+  directly after the line that starts with `parent is the record`
+
 ## DEPENDENCIES
 
 - name: libaql
@@ -6679,7 +7486,7 @@ Status: pending
 Scaffold: true
 
 Included BEHAVIORs:
-  query, execute, tool-registration, manual-mode, load-configuration, request-account, read-statement, describe-statement, insert-statement, update-statement, delete-statement, resolve-statement, entity-catalog, custom-fields, resolve-names, resolve-product, plan-fetch, join-records, convert-record, evaluate-condition, build-rows, check-write-values, write-request, aha-request, error-messages, choose-example-key
+  query, execute, tool-registration, manual-mode, load-configuration, request-account, read-statement, describe-statement, insert-statement, update-statement, delete-statement, watcher-statement, resolve-statement, entity-catalog, custom-fields, resolve-names, resolve-product, plan-fetch, join-records, convert-record, evaluate-condition, build-rows, check-write-values, write-request, aha-request, error-messages, choose-example-key
 
 Acceptance criteria:
   test -x ./mcp-server-aha-aql
@@ -6692,7 +7499,7 @@ Included BEHAVIORs:
   load-configuration, aha-request, entity-catalog, error-messages, choose-example-key, resolve-product, custom-fields
 
 Deferred BEHAVIORs:
-  resolve-names, resolve-statement, plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
+  resolve-names, resolve-statement, plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, watcher-statement, query, execute, tool-registration, request-account, manual-mode
 
 Acceptance criteria:
   make test
@@ -6711,7 +7518,7 @@ Included BEHAVIORs:
   resolve-names, resolve-statement
 
 Deferred BEHAVIORs:
-  plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
+  plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement, check-write-values, write-request, insert-statement, update-statement, delete-statement, watcher-statement, query, execute, tool-registration, request-account, manual-mode
 
 Acceptance criteria:
   make test
@@ -6723,7 +7530,7 @@ Included BEHAVIORs:
   plan-fetch, join-records, convert-record, evaluate-condition, build-rows, read-statement, describe-statement
 
 Deferred BEHAVIORs:
-  check-write-values, write-request, insert-statement, update-statement, delete-statement, query, execute, tool-registration, request-account, manual-mode
+  check-write-values, write-request, insert-statement, update-statement, delete-statement, watcher-statement, query, execute, tool-registration, request-account, manual-mode
 
 Acceptance criteria:
   make test
@@ -6732,7 +7539,7 @@ Acceptance criteria:
 Status: pending
 
 Included BEHAVIORs:
-  check-write-values, write-request, insert-statement, update-statement, delete-statement
+  check-write-values, write-request, insert-statement, update-statement, delete-statement, watcher-statement
 
 Deferred BEHAVIORs:
   query, execute, tool-registration, request-account, manual-mode
