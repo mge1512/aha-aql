@@ -1,15 +1,18 @@
 #!/bin/bash
-# aha-checks.sh - the checks 1 to 26 of the aha-aql notes (section 6)
+# aha-checks.sh - the checks 1 to 26 of the aha-aql notes (section 6), and
+# check 27 for the watchers of a record
 #
 # Sends the requests that mcp-server-aha-aql 0.20.0 would send, with curl,
 # and prints what Aha! answers. Use a product that can be thrown away.
+# Check 27 is different: no version of the server sends its requests yet.
+# It collects the facts for a field watchers.
 #
 # Usage:
 #   aha-checks.sh products [TEXT]
 #                         list the products that the API key can see, with
 #                         key and name. With TEXT: only the products that
 #                         have TEXT in the key or in the name
-#   aha-checks.sh show    print the requests of both parts and send nothing
+#   aha-checks.sh show    print the requests of all parts and send nothing
 #   aha-checks.sh read    the checks that only read: 1, 8, 10, 11, 12, 17 and
 #                         19 to 22. Most requests go to the test product.
 #                         Page 1 of the account-wide lists is read too,
@@ -17,6 +20,12 @@
 #   aha-checks.sh write   the checks that create and change records in the
 #                         test product: 2 to 7, 13 to 16, 18 and 21 to 26.
 #                         The script deletes these records at the end
+#   aha-checks.sh watchers
+#                         check 27 alone: which reading shows the watchers
+#                         of a feature and of an epic, and what an update
+#                         with watchers does. The script creates 1 release,
+#                         1 feature and 1 epic in the test product and
+#                         deletes them at the end
 #
 # Settings, from the environment:
 #   AHA_SUBDOMAIN       the account name, as in https://NAME.aha.io
@@ -28,9 +37,16 @@
 #                       DEMO-123. A name must be the name of one product only
 #   AHA_CHECK_SHORT=1   write part: only the checks 3, 25 and 26. The script
 #                       then creates 2 releases, 1 initiative and 1 feature
-#   AHA_CHECK_KEEP=1    write part: keep the records at the end
-#   AHA_CHECK_PAUSE=1   write part: wait for Enter before the records are
-#                       deleted, so that you can look at them in Aha!
+#   AHA_CHECK_KEEP=1    write part and check 27: keep the records at the end
+#   AHA_CHECK_PAUSE=1   write part and check 27: wait for Enter before the
+#                       records are deleted, so that you can look at them
+#                       in Aha!
+#   AHA_CHECK_WATCHER   check 27: the e-mail address of a second user of the
+#                       account. Only with it the check can prove whether an
+#                       update replaces the watchers or adds to them. The
+#                       script makes this user a watcher of its test records
+#                       for a moment, and Aha! can send them notifications
+#                       about these records. Ask them first
 #   AHA_CHECK_EDITABLE=1
 #                       write part: also write to a tags field that takes new
 #                       values. Aha! can keep such values as choices of the
@@ -55,7 +71,7 @@ set -u
 MODE=${1:-}
 FILTER=${2:-}
 case "$MODE" in
-    show|read|write|products) ;;
+    show|read|write|watchers|products) ;;
     *) sed -n '2,/^# Needs/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 
@@ -1149,13 +1165,288 @@ check_25_26() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Check 27: the watchers of a feature and of an epic
+#
+# No version of the server sends these requests yet. The check collects the
+# facts for a field watchers: which reading shows the watchers, and what an
+# update with the member watchers does to the watchers that are there.
+# Its lines name no user: they say "the user of the key", "the second user"
+# and a count of other users.
+# ---------------------------------------------------------------------------
+
+W_FORM=-            # the value of fields that shows the watchers; - is: none
+W_IDS=              # the ids of the watchers of the last reading, one per line
+W_PUT=000           # the status of the last PUT with watchers
+FOUND_ID=
+
+# find_user E-MAIL -> sets FOUND_ID to the id of that user of the account
+find_user() {
+    local page=1 pages=1
+    FOUND_ID=
+    while [ "$page" -le "$pages" ] && [ "$page" -le 15 ]; do
+        PARAMS=("fields=id,email" "per_page=200" "page=$page"); req GET /users
+        ok || return 1
+        FOUND_ID=$(jq -r --arg e "$1" '[.users[]? | select((.email // "" | ascii_downcase) == ($e | ascii_downcase))][0].id // empty' "$OUT" 2> /dev/null)
+        [ -z "$FOUND_ID" ] || return 0
+        pages=$(j '.pagination.total_pages // 1')
+        case "$pages" in ''|*[!0-9]*) pages=1 ;; esac
+        page=$((page + 1))
+    done
+    return 1
+}
+
+# watcher_read ROUTE MEMBER -> sets W_IDS. Returns 1 when the answer has no
+# list of watchers.
+watcher_read() {
+    W_IDS=
+    PARAMS=(); [ -z "$W_FORM" ] || PARAMS=("fields=$W_FORM")
+    req GET "$1"
+    ok || return 1
+    jq -e --arg m "$2" '(.[$m].watchers | type) == "array"' "$OUT" > /dev/null 2>&1 || return 1
+    W_IDS=$(jq -r --arg m "$2" '.[$m].watchers[] | if type == "object" then (.id // .email // "?") else . end | tostring' "$OUT" 2> /dev/null | LC_ALL=C sort)
+    return 0
+}
+
+# watcher_put ROUTE MEMBER JSON-LIST -> the update, and then the reading.
+# Returns 1 when Aha! refuses the update, and 2 when the reading fails.
+# The list is put into the body as it is, so that an id that is written as
+# a number keeps all its digits.
+watcher_put() {
+    req PUT "$1" "{\"$2\":{\"watchers\":$3}}"
+    W_PUT=$STATUS
+    ok || return 1
+    watcher_read "$1" "$2" || return 2
+    return 0
+}
+
+watcher_has() { [ -n "$1" ] && printf '%s\n' "$W_IDS" | grep -qxF -- "$1"; }
+
+# watcher_names MY-ID SECOND-ID -> the watchers of the last reading in words
+watcher_names() {
+    local id n=0 out=
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        if [ "$id" = "$1" ]; then out="$out, the user of the key"
+        elif [ -n "$2" ] && [ "$id" = "$2" ]; then out="$out, the second user"
+        else n=$((n + 1)); fi
+    done <<< "$W_IDS"
+    [ "$n" -eq 0 ] || out="$out, $n other"
+    if [ -z "$out" ]; then echo nobody; else echo "${out#, }"; fi
+}
+
+# watcher_refused WHAT TEXT RC: the line for an update that did not get to
+# its reading
+watcher_refused() {
+    if [ "$3" -eq 1 ]; then line INFO 27 "$1: PUT with $2 is refused: status $W_PUT: $(excerpt)"
+    else line FAIL 27 "$1: the reading after PUT with $2 failed: status $STATUS: $(excerpt)"; fi
+}
+
+# watcher_members MEMBER -> the members of the first watcher of the last answer
+# shellcheck disable=SC2016  # a jq program, not shell
+watcher_members() { j --arg m "$1" '.[$m].watchers[0] | if type == "object" then (keys | join(", ")) else "none: it is a " + type end'; }
+
+# watchers_of WHAT ROUTE MEMBER LIST-ROUTE LIST-MEMBER REF MY-ID MY-E-MAIL SECOND-ID
+# shellcheck disable=SC2016  # jq programs, not shell
+watchers_of() {
+    local what=$1 route=$2 member=$3 lroute=$4 lmember=$5 ref=$6 me=$7 mail=$8 other=$9
+    local form label rc start emptied=0 shown=0 idlist
+
+    if [ "$MODE" = show ]; then
+        req GET "$route"
+        PARAMS=("fields=watchers"); req GET "$route"
+        PARAMS=("fields=*,watchers"); req GET "$route"
+        PARAMS=("fields=reference_num,watchers" "per_page=200" "page=1"); req GET "$lroute"
+        echo "          after each PUT: the GET that shows the watchers"
+        req PUT "$route" "{\"$member\":{\"watchers\":[]}}"
+        req PUT "$route" "{\"$member\":{\"watchers\":[\"{my id}\"]}}"
+        req PUT "$route" "{\"$member\":{\"watchers\":[\"{my e-mail}\"]}}"
+        echo "          only with AHA_CHECK_WATCHER:"
+        req PUT "$route" "{\"$member\":{\"watchers\":[\"{id of the second user}\"]}}"
+        return 0
+    fi
+
+    # Which reading shows the watchers. The readings that follow take the
+    # form with the smallest answer.
+    W_FORM=-
+    for form in "" "watchers" "*,watchers"; do
+        label="fields=$form"; [ -n "$form" ] || label="no parameter fields"
+        PARAMS=(); [ -z "$form" ] || PARAMS=("fields=$form")
+        req GET "$route"
+        if ! ok; then line FAIL 27 "$what read by its id, $label: status $STATUS: $(excerpt)"; continue; fi
+        if jq -e --arg m "$member" '(.[$m].watchers | type) == "array"' "$OUT" > /dev/null 2>&1; then
+            line INFO 27 "$what read by its id, $label: the member watchers is a list. The record has $(j --arg m "$member" '.[$m] | keys | length') members"
+            if [ "$W_FORM" = - ] || [ "$form" = watchers ]; then W_FORM=$form; fi
+        else
+            line INFO 27 "$what read by its id, $label: no member watchers"
+        fi
+    done
+    if [ "$W_FORM" = - ]; then
+        line INFO 27 "$what: no reading shows the watchers, so the check cannot see what an update does"
+        return 0
+    fi
+    if ! watcher_read "$route" "$member"; then
+        line FAIL 27 "$what: the reading of the watchers failed: status $STATUS: $(excerpt)"; return 0
+    fi
+    start=no; watcher_has "$me" && start=yes
+    line INFO 27 "$what: is the user of the key, who created it, a watcher from the start: $start. Watchers: $(watcher_names "$me" "$other")"
+    if [ -n "$W_IDS" ]; then shown=1; detail "one watcher has the members: $(watcher_members "$member")"; fi
+
+    PARAMS=("fields=reference_num,watchers" "per_page=200" "page=1"); req GET "$lroute"
+    if ! ok; then
+        line FAIL 27 "$what in the list $lroute, fields=reference_num,watchers: status $STATUS: $(excerpt)"
+    elif jq -e --arg m "$lmember" --arg r "$ref" '[.[$m][]? | select(.reference_num == $r)][0].watchers | type == "array"' "$OUT" > /dev/null 2>&1; then
+        line INFO 27 "$what in the list $lroute, fields=reference_num,watchers: the member watchers is a list"
+    else
+        line INFO 27 "$what in the list $lroute, fields=reference_num,watchers: no member watchers"
+    fi
+
+    # An empty list, when somebody is a watcher.
+    if [ -n "$W_IDS" ]; then
+        watcher_put "$route" "$member" '[]'; rc=$?
+        if [ $rc -ne 0 ]; then watcher_refused "$what" "an empty list" $rc; [ $rc -eq 1 ] || return 0
+        elif [ -z "$W_IDS" ]; then emptied=1; line INFO 27 "$what: PUT with an empty list removes all watchers"
+        else line INFO 27 "$what: PUT with an empty list has the status $W_PUT and removes nobody. Watchers now: $(watcher_names "$me" "$other")"; fi
+    fi
+
+    # The user of the key by the id, when that user is no watcher now.
+    idlist=$(jq -cn --arg a "$me" '[$a]')
+    if watcher_has "$me"; then
+        line INFO 27 "$what: the user of the key cannot be taken off the list, so the check cannot see what an update with that user does"
+    else
+        watcher_put "$route" "$member" "$idlist"; rc=$?
+        if [ $rc -eq 0 ] && watcher_has "$me"; then
+            line INFO 27 "$what: PUT with watchers [\"id\"], the id as text, makes the user a watcher"
+        else
+            if [ $rc -ne 0 ]; then watcher_refused "$what" "watchers [\"id\"], the id as text," $rc; [ $rc -eq 1 ] || return 0
+            else line INFO 27 "$what: PUT with watchers [\"id\"], the id as text, has the status $W_PUT, and the user is no watcher"; fi
+            case "$me" in
+                *[!0-9]*) ;;
+                *)  idlist="[$me]"
+                    watcher_put "$route" "$member" "$idlist"; rc=$?
+                    if [ $rc -eq 0 ] && watcher_has "$me"; then line INFO 27 "$what: PUT with watchers [id], the id as a number, makes the user a watcher"
+                    elif [ $rc -ne 0 ]; then watcher_refused "$what" "watchers [id], the id as a number," $rc; [ $rc -eq 1 ] || return 0
+                    else line INFO 27 "$what: PUT with watchers [id], the id as a number, has the status $W_PUT, and the user is no watcher"; fi ;;
+            esac
+        fi
+        if [ $rc -eq 0 ] && [ $shown -eq 0 ] && [ -n "$W_IDS" ]; then shown=1; detail "one watcher has the members: $(watcher_members "$member")"; fi
+        # The empty list, when the start had no watcher to remove.
+        if [ "$start" = no ] && watcher_has "$me"; then
+            watcher_put "$route" "$member" '[]'; rc=$?
+            if [ $rc -ne 0 ]; then watcher_refused "$what" "an empty list" $rc; [ $rc -eq 1 ] || return 0
+            elif [ -z "$W_IDS" ]; then emptied=1; line INFO 27 "$what: PUT with an empty list removes all watchers"
+            else line INFO 27 "$what: PUT with an empty list has the status $W_PUT and removes nobody. Watchers now: $(watcher_names "$me" "$other")"; fi
+        fi
+    fi
+
+    # The user of the key by the e-mail address, from a list without that user.
+    if [ "$emptied" = 1 ]; then
+        if watcher_has "$me"; then watcher_put "$route" "$member" '[]'; fi
+        watcher_put "$route" "$member" "$(jq -cn --arg a "$mail" '[$a]')"; rc=$?
+        if [ $rc -ne 0 ]; then watcher_refused "$what" "watchers [e-mail address]" $rc; [ $rc -eq 1 ] || return 0
+        elif watcher_has "$me"; then line INFO 27 "$what: PUT with watchers [e-mail address] makes the user a watcher"
+        else line INFO 27 "$what: PUT with watchers [e-mail address] has the status $W_PUT, and the user is no watcher"; fi
+    else
+        line SKIP 27 "$what: an e-mail address in place of the id: the check needs a list without the user of the key, and it cannot make one"
+    fi
+
+    # Replace or add: this needs a second user who is no watcher yet.
+    if [ -z "$other" ]; then
+        if [ "$emptied" = 1 ]; then line INFO 27 "$what: replace or add: an empty list removes all watchers, so an update probably replaces the list. AHA_CHECK_WATCHER proves it"
+        else line SKIP 27 "$what: replace or add: set AHA_CHECK_WATCHER to the e-mail address of a second user"; fi
+        return 0
+    fi
+    if ! watcher_has "$me"; then watcher_put "$route" "$member" "$idlist"; fi
+    if ! watcher_has "$me" || watcher_has "$other"; then
+        line SKIP 27 "$what: replace or add: the check needs the user of the key as a watcher and the second user as none. Watchers now: $(watcher_names "$me" "$other")"
+        return 0
+    fi
+    case "$idlist" in '["'*) idlist=$(jq -cn --arg a "$other" '[$a]') ;; *) idlist="[$other]" ;; esac
+    watcher_put "$route" "$member" "$idlist"; rc=$?
+    if [ $rc -ne 0 ]; then watcher_refused "$what" "the id of the second user" $rc; return 0; fi
+    if watcher_has "$other" && ! watcher_has "$me"; then
+        line INFO 27 "$what: an update REPLACES the watchers: after PUT with the id of the second user, the user of the key is no watcher any more"
+    elif watcher_has "$other"; then
+        line INFO 27 "$what: an update ADDS to the watchers: after PUT with the id of the second user, both users are watchers"
+    else
+        line INFO 27 "$what: PUT with the id of the second user has the status $W_PUT. Watchers now: $(watcher_names "$me" "$other")"
+    fi
+    # Take the second user off again, where the API has a way.
+    if [ "$emptied" = 1 ]; then watcher_put "$route" "$member" '[]'; fi
+    if watcher_has "$other"; then detail "the second user is still a watcher of $ref. The script deletes the record at the end"
+    else detail "the second user is no watcher of $ref any more"; fi
+}
+
+# check_27 FEATURE EPIC RELEASE MY-E-MAIL MY-ID
+check_27() {
+    local f=$1 e=$2 r=$3 mail=$4 me=$5 other='' wanted=${AHA_CHECK_WATCHER:-}
+    if [ "$MODE" = show ]; then
+        echo "          only with AHA_CHECK_WATCHER:"
+        PARAMS=("fields=id,email" "per_page=200" "page=1"); req GET /users
+        watchers_of "a feature" "/features/$f" feature "/releases/$r/features" features "$f" "$me" "$mail" "{second id}"
+        watchers_of "an epic" "/epics/$e" epic "/releases/$r/epics" epics "$e" "$me" "$mail" "{second id}"
+        PARAMS=("fields=watchers"); req GET "/releases/$r"
+        return 0
+    fi
+    if [ -z "$me" ] || [ -z "$mail" ]; then
+        line FAIL 27 "GET /me gave no id or no e-mail address, so the check cannot run"; return 0
+    fi
+    if [ -n "$wanted" ]; then
+        if find_user "$wanted"; then
+            if [ "$FOUND_ID" = "$me" ]; then line SKIP 27 "AHA_CHECK_WATCHER names the user of the key. The check needs a second user"
+            else other=$FOUND_ID; line INFO 27 "AHA_CHECK_WATCHER: the second user is in the list of users"; fi
+        else
+            line SKIP 27 "AHA_CHECK_WATCHER: GET /users shows no user with that e-mail address (status $STATUS)"
+        fi
+    fi
+    watchers_of "a feature" "/features/$f" feature "/releases/$r/features" features "$f" "$me" "$mail" "$other"
+    if [ -n "$e" ]; then
+        watchers_of "an epic" "/epics/$e" epic "/releases/$r/epics" epics "$e" "$me" "$mail" "$other"
+    else
+        line SKIP 27 "an epic: the test product took none"
+    fi
+    # A release: only the reading, in the form that the last record took.
+    [ "$W_FORM" != - ] || W_FORM=watchers
+    PARAMS=(); [ -z "$W_FORM" ] || PARAMS=("fields=$W_FORM")
+    req GET "/releases/$r"
+    if ok && jq -e '(.release.watchers | type) == "array"' "$OUT" > /dev/null 2>&1; then
+        line INFO 27 "a release read by its id in the same form: the member watchers is a list"
+    else
+        line INFO 27 "a release read by its id in the same form: no member watchers (status $STATUS)"
+    fi
+}
+
+# watchers_part: the records that check 27 needs, and the check
+watchers_part() {
+    local r1 f1 e1='' me_email me_id body
+    echo "Setup: records with the name prefix '$PREFIX' in the product $PRODUCT"
+    req GET /me
+    me_email=$(j '.user.email // empty'); me_id=$(j '.user.id // empty')
+    [ "$MODE" = show ] && { me_email="{my e-mail}"; me_id="{my id}"; }
+    body=$(jq -cn --arg n "$PREFIX R1" '{release: {name: $n}}')
+    create release "/products/$PID/releases" "$body" release || return
+    r1=$REF; CREATED+=("/products/$PID/releases/$r1")
+    body=$(jq -cn --arg n "$PREFIX F1" '{feature: {name: $n}}')
+    create feature "/releases/$r1/features" "$body" feature || return
+    f1=$REF; CREATED+=("/features/$f1")
+    body=$(jq -cn --arg n "$PREFIX E1" '{epic: {name: $n}}')
+    req POST "/releases/$r1/epics" "$body"
+    if [ "$MODE" = show ]; then
+        e1="{epic}"; CREATED+=("/epics/{epic}")
+    else
+        e1=$(j '.epic.reference_num // empty')
+        if ok && [ -n "$e1" ]; then CREATED+=("/epics/$e1"); detail "created epic $e1"; else e1=; fi
+    fi
+    check_27 "$f1" "$e1" "$r1" "$me_email" "$me_id"
+}
+
 cleanup_records() {
     local i route
     [ ${#CREATED[@]} -gt 0 ] || return 0
     if [ "${AHA_CHECK_KEEP:-}" = 1 ]; then
         echo "Kept, because AHA_CHECK_KEEP is 1:"; printf '  %s\n' "${CREATED[@]}"; return 0
     fi
-    if [ "${AHA_CHECK_PAUSE:-}" = 1 ] && [ "$MODE" = write ]; then
+    if [ "${AHA_CHECK_PAUSE:-}" = 1 ] && { [ "$MODE" = write ] || [ "$MODE" = watchers ]; }; then
         printf 'The records are still there. Look at them in Aha!, then press Enter to delete them: '
         read -r _ < /dev/tty
     fi
@@ -1196,6 +1487,8 @@ if [ "$MODE" = show ]; then
     find_product; check_1; check_forms; check_21; check_22; check_8; check_10_11; check_12; check_17
     echo "The requests of the write part:"
     write_part; cleanup_records
+    echo "The requests of check 27, the mode watchers:"
+    CREATED=(); watchers_part; cleanup_records
     exit 0
 fi
 
@@ -1214,6 +1507,21 @@ if [ "$MODE" = read ]; then
     check_12
     check_17
     line INFO 9 "by hand: read a record of a product that the user of the key cannot see. The server expects the status 404"
+elif [ "$MODE" = watchers ]; then
+    cat <<TEXT
+Check 27 creates these records in the product $PRODUCT, '$PNAME', of the account $SUB:
+1 release, 1 feature, and 1 epic where the product takes one. It deletes them at the end.
+TEXT
+    if [ -n "${AHA_CHECK_WATCHER:-}" ]; then
+        echo "It makes the second user a watcher of these records for a moment. Aha! can send that user notifications."
+    fi
+    printf 'Type the product key to go on: '
+    read -r answer
+    [ "${answer^^}" = "${PRODUCT^^}" ] || { echo "stopped"; exit 1; }
+    trap 'echo; echo "interrupted"; AHA_CHECK_PAUSE=0; cleanup_records; exit 130' INT TERM
+    watchers_part
+    cleanup_records
+    trap - INT TERM
 else
     if [ "${AHA_CHECK_SHORT:-}" = 1 ]; then
         cat <<TEXT
